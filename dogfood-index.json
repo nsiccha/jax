@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/jax",
     "ref": "dogfood",
-    "sha": "5cd3c4253c10f6c9a7705b1709a824c6fca2f160"
+    "sha": "5d98bdd882dd091e219c80397be87b59ef8dee9b"
   },
   "upstream": {
     "repo": "jax-ml/jax",
     "ref": "main",
-    "sha": "4ced1e1f63bacb676693920add51ec9e15c40b12"
+    "sha": "c1e1f0abefd9b2fd718709229239be9a7ca5b6dd"
   },
-  "prepared_at": "2026-11-18T22:11:29+00:00",
+  "prepared_at": "2026-11-21T11:37:17+00:00",
   "problems": [
     {
       "id": "custom-vjp-input-residual",
@@ -104,6 +104,22 @@
           ],
           "result": "passed",
           "detail": "7 selected case(s) passed at a67d713e1c649b84dac8c456b0576086df5bb546. The complete checkify module passed all 129 cases on the same CPU runtime."
+        },
+        {
+          "base": "c1e1f0abefd9b2fd718709229239be9a7ca5b6dd",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "7 regression cases failed on upstream c1e1f0abefd9b2fd718709229239be9a7ca5b6dd with jaxlib 0.12.1 on CPU. The standalone example produced 1.0."
+        },
+        {
+          "base": "c1e1f0abefd9b2fd718709229239be9a7ca5b6dd",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 7 cases passed at 5d98bdd882dd091e219c80397be87b59ef8dee9b. The complete checkify suite passed all 131 cases. The standalone example produced -0.9899925."
         }
       ],
       "draft": {
@@ -179,6 +195,22 @@
           ],
           "result": "passed",
           "detail": "1 selected case(s) passed at a67d713e1c649b84dac8c456b0576086df5bb546. The complete checkify module passed all 129 cases on the same CPU runtime."
+        },
+        {
+          "base": "c1e1f0abefd9b2fd718709229239be9a7ca5b6dd",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "1 regression case failed on upstream c1e1f0abefd9b2fd718709229239be9a7ca5b6dd with jaxlib 0.12.1 on CPU. The standalone example produced AttributeError: 'Error' object has no attribute 'has_error'."
+        },
+        {
+          "base": "c1e1f0abefd9b2fd718709229239be9a7ca5b6dd",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 1 case passed at 5d98bdd882dd091e219c80397be87b59ef8dee9b. The complete checkify suite passed all 131 cases. The standalone example produced -inf."
         }
       ],
       "draft": {
@@ -259,6 +291,22 @@
           ],
           "result": "passed",
           "detail": "1 selected case(s) passed at a67d713e1c649b84dac8c456b0576086df5bb546. The complete checkify module passed all 129 cases on the same CPU runtime."
+        },
+        {
+          "base": "c1e1f0abefd9b2fd718709229239be9a7ca5b6dd",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "1 regression case failed on upstream c1e1f0abefd9b2fd718709229239be9a7ca5b6dd with jaxlib 0.12.1 on CPU. The standalone example produced None."
+        },
+        {
+          "base": "c1e1f0abefd9b2fd718709229239be9a7ca5b6dd",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 1 case passed at 5d98bdd882dd091e219c80397be87b59ef8dee9b. The complete checkify suite passed all 131 cases. The standalone example produced too large (`check` failed)."
         }
       ],
       "draft": {
@@ -344,6 +392,22 @@
           ],
           "result": "passed",
           "detail": "2 selected case(s) passed at a67d713e1c649b84dac8c456b0576086df5bb546. The complete checkify module passed all 129 cases on the same CPU runtime."
+        },
+        {
+          "base": "c1e1f0abefd9b2fd718709229239be9a7ca5b6dd",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "2 regression cases failed on upstream c1e1f0abefd9b2fd718709229239be9a7ca5b6dd with jaxlib 0.12.1 on CPU. The standalone example produced ValueError: foreach() argument 2 is shorter than argument 1."
+        },
+        {
+          "base": "c1e1f0abefd9b2fd718709229239be9a7ca5b6dd",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 2 cases passed at 5d98bdd882dd091e219c80397be87b59ef8dee9b. The complete checkify suite passed all 131 cases. The standalone example produced -0.9899925."
         }
       ],
       "draft": {
