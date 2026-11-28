@@ -18,6 +18,7 @@ import contextlib
 import os
 import re
 import tempfile
+from typing import overload
 
 from absl.testing import parameterized
 import jax
@@ -51,7 +52,6 @@ except ImportError:
 
 
 _cext = mgpu.dialect._cext if mgpu.dialect is not None else None
-# TODO(bchetioui): simplify other use sites to use the aliases directly.
 TileTransformAttr = mgpu.dialect.TileTransformAttr
 SwizzleTransformAttr = mgpu.dialect.SwizzleTransformAttr
 
@@ -86,10 +86,21 @@ def workgroup_ptr_ty() -> ir.Type:
   return llvm.PointerType.get(workgroup_nvptx_address_space)
 
 
-def undefs(*tys: ir.Type) -> list[ir.Value]:
-  """Returns a list of undefined values of the given types."""
+@overload
+def undefs(ty: ir.Type, /) -> ir.Value: ...
+
+
+@overload
+def undefs(
+    ty0: ir.Type, ty1: ir.Type, /, *tys: ir.Type
+) -> list[ir.Value]: ...
+
+
+def undefs(*tys: ir.Type) -> ir.Value | list[ir.Value]:
+  """Returns undefined values of the given types."""
   # TODO(allanrenucci): Use `ub.poison` once Python bindings are available.
-  return [builtin.unrealized_conversion_cast([ty], []) for ty in tys]
+  values = [builtin.unrealized_conversion_cast([ty], []) for ty in tys]
+  return values[0] if len(values) == 1 else values
 
 
 class MosaicGpuTest(parameterized.TestCase):
@@ -1247,7 +1258,7 @@ ir.MLIRError,
 
   def test_multimem_load_reduce_unsupported_int_bitwidth(self):
     with ir.InsertionPoint(self.module.body):
-      source, = undefs(ir.MemRefType.get([4], ir.IntegerType.get_signless(16)))
+      source = undefs(ir.MemRefType.get([4], ir.IntegerType.get_signless(16)))
       mgpu.dialect.MultimemLoadReduceOp(
           source=source,
           reduction_type=mgpu.dialect.MultimemLoadReductionType.Add,
@@ -1257,7 +1268,7 @@ ir.MLIRError,
 
   def test_multimem_load_reduce_missing_signedness(self):
     with ir.InsertionPoint(self.module.body):
-      source, = undefs(ir.MemRefType.get([4], ir.IntegerType.get_signless(32)))
+      source = undefs(ir.MemRefType.get([4], ir.IntegerType.get_signless(32)))
       mgpu.dialect.MultimemLoadReduceOp(
           source=source,
           reduction_type=mgpu.dialect.MultimemLoadReductionType.Max,
@@ -1267,7 +1278,7 @@ ir.MLIRError,
 
   def test_multimem_load_reduce_unsupported_float_reduction(self):
     with ir.InsertionPoint(self.module.body):
-      source, = undefs(ir.MemRefType.get([4], ir.F16Type.get()))
+      source = undefs(ir.MemRefType.get([4], ir.F16Type.get()))
       mgpu.dialect.MultimemLoadReduceOp(
           source=source,
           reduction_type=mgpu.dialect.MultimemLoadReductionType.And,
@@ -1277,7 +1288,7 @@ ir.MLIRError,
 
   def test_multimem_load_reduce_unsupported_f32_reduction(self):
     with ir.InsertionPoint(self.module.body):
-      source, = undefs(ir.MemRefType.get([4], ir.F32Type.get()))
+      source = undefs(ir.MemRefType.get([4], ir.F32Type.get()))
       mgpu.dialect.MultimemLoadReduceOp(
           source=source,
           reduction_type=mgpu.dialect.MultimemLoadReductionType.Min,
@@ -1287,7 +1298,7 @@ ir.MLIRError,
 
   def test_multimem_load_reduce_unsupported_float_type(self):
     with ir.InsertionPoint(self.module.body):
-      source, = undefs(ir.MemRefType.get([4], ir.F64Type.get()))
+      source = undefs(ir.MemRefType.get([4], ir.F64Type.get()))
       mgpu.dialect.MultimemLoadReduceOp(
           source=source,
           reduction_type=mgpu.dialect.MultimemLoadReductionType.Add,
@@ -1298,7 +1309,7 @@ ir.MLIRError,
   def test_multimem_load_reduce_source_not_in_gmem(self):
     smem = mgpu_utils.smem()
     with ir.InsertionPoint(self.module.body):
-      source, = undefs(ir.MemRefType.get([4], ir.F16Type.get(), memory_space=smem))
+      source = undefs(ir.MemRefType.get([4], ir.F16Type.get(), memory_space=smem))
       mgpu.dialect.MultimemLoadReduceOp(
           source=source,
           reduction_type=mgpu.dialect.MultimemLoadReductionType.Add,
@@ -1308,7 +1319,7 @@ ir.MLIRError,
 
   def test_multimem_load_reduce_valid_int(self):
     with ir.InsertionPoint(self.module.body):
-      source, = undefs(ir.MemRefType.get([4], ir.IntegerType.get_signless(32)))
+      source = undefs(ir.MemRefType.get([4], ir.IntegerType.get_signless(32)))
       mgpu.dialect.MultimemLoadReduceOp(
           source=source,
           reduction_type=mgpu.dialect.MultimemLoadReductionType.Add,
@@ -1317,7 +1328,7 @@ ir.MLIRError,
 
   def test_multimem_load_reduce_valid_float(self):
     with ir.InsertionPoint(self.module.body):
-      source, = undefs(ir.MemRefType.get([4], ir.F16Type.get()))
+      source = undefs(ir.MemRefType.get([4], ir.F16Type.get()))
       mgpu.dialect.MultimemLoadReduceOp(
           source=source,
           reduction_type=mgpu.dialect.MultimemLoadReductionType.Add,
@@ -1381,7 +1392,7 @@ ir.MLIRError,
           [1], mgpu.dialect.BarrierType.get(), memory_space=mgpu_utils.smem()
       )
       vec_ty = ir.VectorType.get([128, 64], f32)
-      [outer_val] = undefs(f32)
+      outer_val = undefs(f32)
 
       # Empty allocations and no results.
       empty_scope = mgpu.dialect.run_scoped(buffer_types=[], buffer_attrs=[])
@@ -1492,7 +1503,7 @@ ir.MLIRError,
     with ir.InsertionPoint(self.module.body):
       f32 = ir.F32Type.get()
       i32 = ir.IntegerType.get_signless(32)
-      [val] = undefs(i32)
+      val = undefs(i32)
       scope = mgpu.dialect.run_scoped(
           buffer_types=[], buffer_attrs=[], results=[f32]
       )
@@ -1538,7 +1549,7 @@ ir.MLIRError,
 
   def test_broadcast_in_dim_ok(self):
     with ir.InsertionPoint(self.module.body):
-      (operand,) = undefs(ir.VectorType.get([64], ir.F32Type.get()))
+      operand = undefs(ir.VectorType.get([64], ir.F32Type.get()))
       mgpu.dialect.broadcast_in_dim(
           ir.VectorType.get([64, 64], ir.F32Type.get()),
           operand,
@@ -1549,7 +1560,7 @@ ir.MLIRError,
 
   def test_broadcast_in_dim_size_1_dim_ok(self):
     with ir.InsertionPoint(self.module.body):
-      (operand,) = undefs(ir.VectorType.get([1, 64], ir.F32Type.get()))
+      operand = undefs(ir.VectorType.get([1, 64], ir.F32Type.get()))
       mgpu.dialect.broadcast_in_dim(
           ir.VectorType.get([64, 64], ir.F32Type.get()),
           operand,
@@ -1560,7 +1571,7 @@ ir.MLIRError,
 
   def test_broadcast_in_dim_no_0d(self):
     with ir.InsertionPoint(self.module.body):
-      (operand,) = undefs(ir.VectorType.get([], ir.F32Type.get()))
+      operand = undefs(ir.VectorType.get([], ir.F32Type.get()))
       mgpu.dialect.broadcast_in_dim(
           ir.VectorType.get([64], ir.F32Type.get()),
           operand,
@@ -1575,7 +1586,7 @@ ir.MLIRError,
 
   def test_broadcast_in_dim_no_input_larger_than_output(self):
     with ir.InsertionPoint(self.module.body):
-      (operand,) = undefs(ir.VectorType.get([64, 64], ir.F32Type.get()))
+      operand = undefs(ir.VectorType.get([64, 64], ir.F32Type.get()))
       mgpu.dialect.broadcast_in_dim(
           ir.VectorType.get([64], ir.F32Type.get()),
           operand,
@@ -1590,7 +1601,7 @@ ir.MLIRError,
 
   def test_broadcast_in_dim_too_many_dims(self):
     with ir.InsertionPoint(self.module.body):
-      (operand,) = undefs(ir.VectorType.get([64], ir.F32Type.get()))
+      operand = undefs(ir.VectorType.get([64], ir.F32Type.get()))
       mgpu.dialect.broadcast_in_dim(
           ir.VectorType.get([64, 64], ir.F32Type.get()),
           operand,
@@ -1605,7 +1616,7 @@ ir.MLIRError,
 
   def test_broadcast_in_dim_dim_oob(self):
     with ir.InsertionPoint(self.module.body):
-      (operand,) = undefs(ir.VectorType.get([64], ir.F32Type.get()))
+      operand = undefs(ir.VectorType.get([64], ir.F32Type.get()))
       mgpu.dialect.broadcast_in_dim(
           ir.VectorType.get([64, 64], ir.F32Type.get()),
           operand,
@@ -1620,7 +1631,7 @@ ir.MLIRError,
 
   def test_broadcast_in_dim_dim_transpose(self):
     with ir.InsertionPoint(self.module.body):
-      (operand,) = undefs(ir.VectorType.get([64, 64, 64, 64], ir.F32Type.get()))
+      operand = undefs(ir.VectorType.get([64, 64, 64, 64], ir.F32Type.get()))
       mgpu.dialect.broadcast_in_dim(
           ir.VectorType.get([64, 64, 64, 64], ir.F32Type.get()),
           operand,
@@ -1635,7 +1646,7 @@ ir.MLIRError,
 
   def test_broadcast_in_dim_dim_size_mismatch(self):
     with ir.InsertionPoint(self.module.body):
-      (operand,) = undefs(ir.VectorType.get([2, 64], ir.F32Type.get()))
+      operand = undefs(ir.VectorType.get([2, 64], ir.F32Type.get()))
       mgpu.dialect.broadcast_in_dim(
           ir.VectorType.get([64, 64], ir.F32Type.get()),
           operand,
@@ -1732,7 +1743,7 @@ ir.MLIRError,
       )
       block = op.body.blocks.append()
       with ir.InsertionPoint(block):
-        [ref] = undefs(ref_ty)
+        ref = undefs(ref_ty)
         mgpu.dialect.ReturnOp(operands_=[ref])
 
     with self.assertRaisesRegex(
@@ -1743,7 +1754,7 @@ ir.MLIRError,
 
   def test_tmem_alloc_op_must_have_smem_ref_input(self):
     with ir.InsertionPoint(self.module.body):
-      (smem_ptr,) = undefs(
+      smem_ptr = undefs(
           ir.MemRefType.get([], ir.IntegerType.get_signless(32))
       )
       mgpu.dialect.tmem_alloc(
@@ -1765,7 +1776,7 @@ ir.MLIRError,
 
   def test_tmem_alloc_op_result_must_have_tmem_memory_space(self):
     with ir.InsertionPoint(self.module.body):
-      (smem_ptr,) = undefs(
+      smem_ptr = undefs(
           ir.MemRefType.get(
               [],
               ir.IntegerType.get_signless(32),
@@ -1790,7 +1801,7 @@ ir.MLIRError,
 
   def test_tmem_alloc_op_exact_column_count_must_be_at_most_512(self):
     with ir.InsertionPoint(self.module.body):
-      (smem_ptr,) = undefs(
+      smem_ptr = undefs(
           ir.MemRefType.get(
               [],
               ir.IntegerType.get_signless(32),
@@ -1833,7 +1844,7 @@ ir.MLIRError,
     )
     has_enough_columns = num_columns <= max_columns
     with ir.InsertionPoint(self.module.body):
-      (smem_ptr,) = undefs(
+      smem_ptr = undefs(
           ir.MemRefType.get([], i32, memory_space=mgpu_utils.smem())
       )
       mgpu.dialect.tmem_alloc(
@@ -1857,7 +1868,7 @@ ir.MLIRError,
 
   def test_tmem_alloc_op_bad_packing(self):
     with ir.InsertionPoint(self.module.body):
-      (smem_ptr,) = undefs(
+      smem_ptr = undefs(
           ir.MemRefType.get(
               [],
               ir.IntegerType.get_signless(32),
@@ -1883,7 +1894,7 @@ ir.MLIRError,
 
   def test_tmem_alloc_op_exact_false_column_count_15_ok(self):
     with ir.InsertionPoint(self.module.body):
-      (smem_ptr,) = undefs(
+      smem_ptr = undefs(
           ir.MemRefType.get(
               [],
               ir.IntegerType.get_signless(32),
@@ -1905,7 +1916,7 @@ ir.MLIRError,
 
   def test_tmem_alloc_op_exact_false_column_count_100_ok(self):
     with ir.InsertionPoint(self.module.body):
-      (smem_ptr,) = undefs(
+      smem_ptr = undefs(
           ir.MemRefType.get(
               [],
               ir.IntegerType.get_signless(32),
@@ -1927,7 +1938,7 @@ ir.MLIRError,
 
   def test_tmem_alloc_op_exact_false_column_count_777_packed_not_ok(self):
     with ir.InsertionPoint(self.module.body):
-      (smem_ptr,) = undefs(
+      smem_ptr = undefs(
           ir.MemRefType.get(
               [],
               ir.IntegerType.get_signless(32),
@@ -1953,7 +1964,7 @@ ir.MLIRError,
 
   def test_tmem_alloc_op_exact_false_column_count_778_packed_ok(self):
     with ir.InsertionPoint(self.module.body):
-      (smem_ptr,) = undefs(
+      smem_ptr = undefs(
           ir.MemRefType.get(
               [],
               ir.IntegerType.get_signless(32),
@@ -1980,7 +1991,7 @@ ir.MLIRError,
           ir.BF16Type.get(),
           memory_space=mgpu_utils.tmem(),
       )
-      (smem_ptr,) = undefs(
+      smem_ptr = undefs(
           ir.MemRefType.get(
               [],
               ir.IntegerType.get_signless(32),
@@ -2241,7 +2252,7 @@ ir.MLIRError,
 
   def test_tmem_layout_cast_invalid_tmem_ref(self):
     with ir.InsertionPoint(self.module.body):
-      (tmem_ref,) = undefs(
+      tmem_ref = undefs(
           ir.MemRefType.get(
               [128, 128],
               ir.BF16Type.get(),
@@ -2317,7 +2328,7 @@ ir.MLIRError,
       ref_ty = ir.MemRefType.get(
           (2,), ir.F32Type.get(), memory_space=mgpu_utils.smem()
       )
-      (ref,) = undefs(ref_ty)
+      ref = undefs(ref_ty)
       mgpu.dialect.print_layout("smem: {}", ref)
     self.assertTrue(self.module.operation.verify())
 
@@ -2328,7 +2339,7 @@ ir.MLIRError,
           ir.F32Type.get(),
           memory_space=ir.Attribute.parse("#gpu.address_space<global>"),
       )
-      (ref,) = undefs(ref_ty)
+      ref = undefs(ref_ty)
       mgpu.dialect.print_layout("gmem: {}", ref)
     with self.assertRaisesRegex(
         ir.MLIRError,
@@ -2354,7 +2365,7 @@ ir.MLIRError,
   def test_query_cluster_cancel_invalid_response_size(self):
 
     with ir.InsertionPoint(self.module.body):
-      (result,) = undefs(ir.MemRefType.get([8], ir.IntegerType.get_signless(8)))
+      result = undefs(ir.MemRefType.get([8], ir.IntegerType.get_signless(8)))
       mgpu.dialect.query_cluster_cancel(result)
     with self.assertRaisesRegex(
         ir.MLIRError,
@@ -2379,7 +2390,7 @@ ir.MLIRError,
   def test_query_cluster_cancel_not_in_smem(self):
 
     with ir.InsertionPoint(self.module.body):
-      (result,) = undefs(ir.MemRefType.get([16], ir.IntegerType.get_signless(8)))
+      result = undefs(ir.MemRefType.get([16], ir.IntegerType.get_signless(8)))
       mgpu.dialect.query_cluster_cancel(result)
     with self.assertRaisesRegex(
         ir.MLIRError,
@@ -2447,7 +2458,7 @@ ir.MLIRError,
     )
 
     with ir.InsertionPoint(self.module.body):
-      [outer_val] = undefs(vec_ty)
+      outer_val = undefs(vec_ty)
       scope = mgpu.dialect.alloca_scope([i32, vec_ty])
       with ir.InsertionPoint(scope.body):
         ref1 = mgpu.dialect.alloc_smem(smem_ref_ty1)
@@ -2468,7 +2479,7 @@ ir.MLIRError,
       # `alloc_smem` is nested in an `alloca_scope`, but not directly.
       scope = mgpu.dialect.alloca_scope()
       with ir.InsertionPoint(scope.body):
-        [cond] = undefs(ir.IntegerType.get_signless(1))
+        cond = undefs(ir.IntegerType.get_signless(1))
         with mgpu_utils.when(cond):
           mgpu.dialect.alloc_smem(ref_ty)
         mgpu.dialect.alloca_scope_return([])
@@ -2528,7 +2539,7 @@ ir.MLIRError,
       ty2 = ir.VectorType.get((256,), ir.F32Type.get())
       scope = mgpu.dialect.alloca_scope([ty1])
       with ir.InsertionPoint(scope.body):
-        [v] = undefs(ty2)
+        v = undefs(ty2)
         mgpu.dialect.alloca_scope_return([v])
 
     with self.assertRaisesRegex(
@@ -2540,7 +2551,7 @@ ir.MLIRError,
 
   def test_cumulative_reduction_dimension_must_be_in_range(self):
     with ir.InsertionPoint(self.module.body):
-      [source] = undefs(ir.VectorType.get([128, 128], ir.F32Type.get()))
+      source = undefs(ir.VectorType.get([128, 128], ir.F32Type.get()))
       mgpu.dialect.cumulative_reduction(
           source,
           kind=mgpu.dialect.CumulativeReductionKind.Add,
@@ -2555,7 +2566,7 @@ ir.MLIRError,
   @parameterized.parameters(0, 1)
   def test_cumulative_reduction_with_an_in_range_dimension_passes(self, dimension):
     with ir.InsertionPoint(self.module.body):
-      [source] = undefs(ir.VectorType.get([128, 128], ir.F32Type.get()))
+      source = undefs(ir.VectorType.get([128, 128], ir.F32Type.get()))
       mgpu.dialect.cumulative_reduction(
           source,
           kind=mgpu.dialect.CumulativeReductionKind.Add,
@@ -2565,7 +2576,7 @@ ir.MLIRError,
 
   def test_cumulative_reduction_accepts_a_rank_one_source(self):
     with ir.InsertionPoint(self.module.body):
-      [source] = undefs(ir.VectorType.get([128], ir.F32Type.get()))
+      source = undefs(ir.VectorType.get([128], ir.F32Type.get()))
       mgpu.dialect.cumulative_reduction(
           source,
           kind=mgpu.dialect.CumulativeReductionKind.LogAddExp,
@@ -2656,7 +2667,7 @@ class DialectLoweringTest(MosaicGpuTest):
     elt_ty = ir.BF16Type.get()
     with self.kernel() as launch_ctx:
       memref_ty = ir.MemRefType.get(shape, elt_ty, memory_space=mgpu_utils.smem())
-      in_transforms = ir.ArrayAttr.get([mgpu.dialect.SwizzleTransformAttr.get(128)])
+      in_transforms = ir.ArrayAttr.get([SwizzleTransformAttr.get(128)])
       transforms_attr = ir.ArrayAttr.get([in_transforms])
       mem_slice = mgpu.dialect.slice_smem(memref_ty, 0)
       mem_slice.owner.attributes["out_transforms"] = transforms_attr
@@ -2901,7 +2912,7 @@ class DialectLoweringTest(MosaicGpuTest):
     ]
     in_layouts = out_layouts * 2
     in_transforms = [
-        ir.ArrayAttr.get([mgpu.dialect.SwizzleTransformAttr.get(128)])
+        ir.ArrayAttr.get([SwizzleTransformAttr.get(128)])
     ]
 
     in_layouts = [] if omit_in_layouts else in_layouts
@@ -2920,7 +2931,7 @@ class DialectLoweringTest(MosaicGpuTest):
       block = op.body.blocks.append(*args_ty)
       with ir.InsertionPoint(block):
         out = undefs(vec_ty)
-        mgpu.dialect.ReturnOp(out)
+        mgpu.dialect.ReturnOp([out])
 
     if omit_in_layouts:
       error = "layout for each vector operand"
@@ -2960,7 +2971,7 @@ class DialectLoweringTest(MosaicGpuTest):
           memory_space=mgpu_utils.smem(),
       )
       in_tiling = (16, 32)
-      tile_transform_attr = mgpu.dialect.TileTransformAttr.get(in_tiling)
+      tile_transform_attr = TileTransformAttr.get(in_tiling)
       transforms_attr = ir.ArrayAttr.get([ir.ArrayAttr.get([tile_transform_attr])])
       slice_op = mgpu.dialect.SliceSMEMOp(ty_logical, 0)
       slice_op.attributes["out_transforms"] = transforms_attr
@@ -2969,7 +2980,7 @@ class DialectLoweringTest(MosaicGpuTest):
       attributes = ref_transposed.owner.attributes
       attributes["in_transforms"] = transforms_attr
       out_tiling = in_tiling[::-1]
-      tile_transform_attr = mgpu.dialect.TileTransformAttr.get(out_tiling)
+      tile_transform_attr = TileTransformAttr.get(out_tiling)
       transforms_attr = ir.ArrayAttr.get([ir.ArrayAttr.get([tile_transform_attr])])
       attributes["out_transforms"] = transforms_attr
 
@@ -2987,7 +2998,7 @@ class DialectLoweringTest(MosaicGpuTest):
           memory_space=mgpu_utils.smem(),
       )
       in_tiling = (16, 32)
-      tile_transform_attr = mgpu.dialect.TileTransformAttr.get(in_tiling)
+      tile_transform_attr = TileTransformAttr.get(in_tiling)
       transforms_attr = ir.ArrayAttr.get([ir.ArrayAttr.get([tile_transform_attr])])
       slice_op = mgpu.dialect.SliceSMEMOp(ty_logical, 0)
       slice_op.attributes["out_transforms"] = transforms_attr
@@ -3007,7 +3018,7 @@ class DialectLoweringTest(MosaicGpuTest):
           memory_space=mgpu_utils.smem(),
       )
       in_tiling = (16, 32)
-      tile_transform_attr = mgpu.dialect.TileTransformAttr.get(in_tiling)
+      tile_transform_attr = TileTransformAttr.get(in_tiling)
       transforms_attr = ir.ArrayAttr.get([ir.ArrayAttr.get([tile_transform_attr])])
       slice_op = mgpu.dialect.SliceSMEMOp(ty_logical, 0)
       slice_op.attributes["out_transforms"] = transforms_attr
@@ -3031,7 +3042,7 @@ class DialectLoweringTest(MosaicGpuTest):
           memory_space=mgpu_utils.smem(),
       )
       in_tiling = (16, 32)
-      tile_transform_attr = mgpu.dialect.TileTransformAttr.get(in_tiling)
+      tile_transform_attr = TileTransformAttr.get(in_tiling)
       transforms_attr = ir.ArrayAttr.get([ir.ArrayAttr.get([tile_transform_attr])])
       slice_op = mgpu.dialect.SliceSMEMOp(ty_logical, 0)
       slice_op.attributes["out_transforms"] = transforms_attr
@@ -3155,8 +3166,8 @@ class DialectLoweringTest(MosaicGpuTest):
       smem = mgpu.dialect.slice_smem(ty_logical, 0)
       transforms_attr = ir.ArrayAttr.get([
           ir.ArrayAttr.get([
-              mgpu.dialect.TileTransformAttr.get((64, 64)),
-              mgpu.dialect.SwizzleTransformAttr.get(128),
+              TileTransformAttr.get((64, 64)),
+              SwizzleTransformAttr.get(128),
           ])
       ])
       smem.owner.attributes["out_transforms"] = transforms_attr
@@ -3266,7 +3277,7 @@ class DialectLoweringTest(MosaicGpuTest):
     i32 = ir.IntegerType.get_signless(32)
     shape = (32, 1, 128, 1)
     ref_ty = ir.MemRefType.get(shape, i32, memory_space=mgpu_utils.smem())
-    [ref] = undefs(ref_ty)
+    ref = undefs(ref_ty)
     transposed_ref_ty = mgpu_utils.memref_transpose(ref, (2, 1, 3, 0)).type
     tiling = (8, 1, 1, 4)
     tiled_ty = lowering.transform_type(transposed_ref_ty, (launch_context.TileTransform(tiling),))
@@ -3346,7 +3357,7 @@ class DialectLoweringTest(MosaicGpuTest):
           (32, ir.Float8E8M0FNUType.get),
       ),
   )
-  def test_tcgen05_mma_k96_decomposition(
+  def test_tcgen05_mma_instr_k_decomposition(
       self,
       arch_minor,
       a_scale_128_lane,
@@ -3374,7 +3385,7 @@ class DialectLoweringTest(MosaicGpuTest):
 
       def tiled_ref(shape):
         tiled_shape = mgpu_utils.tile_shape(shape, (8, 256))
-        (ref,) = undefs(ir.MemRefType.get(tiled_shape, f4, memory_space=smem))
+        ref = undefs(ir.MemRefType.get(tiled_shape, f4, memory_space=smem))
         return ref
 
       tmem_addr = arith.constant(i32, 0)
@@ -3409,15 +3420,68 @@ class DialectLoweringTest(MosaicGpuTest):
       )
     self.assertTrue(self.module.operation.verify())
 
-    # Bit 31 of the instruction descriptor selects K=96 (instead of K=64).
+    # Bits 3 (upper) and 31 (lower) of the instruction descriptor encode K.
     instr_ks = []
     for op in self.find_ops(llvm.InlineAsmOp):
       if "tcgen05.mma" in op.asm_string.value:
         idesc = op.operands[3].owner.literal_value & 0xFFFFFFFF
-        instr_ks.append(96 if (idesc >> 31) & 1 else 64)
-    # Every 3 K=64 steps are fused into 2 K=96 steps, and any remaining K=64
-    # steps are issued last.
-    self.assertEqual(instr_ks, [96] * num_k96 + [64] * num_k64)
+        k_encoding = ((idesc >> 3) & 1) << 1 | (idesc >> 31) & 1
+        instr_ks.append({0: 64, 1: 96, 2: 128}[k_encoding])
+    if collective and arch_minor == 7:
+      # On sm_107f, 2 CTA MMAs with M=256 (`m` is the M of each CTA) only issue
+      # K=128 steps.
+      self.assertEqual(instr_ks, [128] * (k // 128))
+    else:
+      # Every 3 K=64 steps are fused into 2 K=96 steps, and any remaining K=64
+      # steps are issued last.
+      self.assertEqual(instr_ks, [96] * num_k96 + [64] * num_k64)
+
+  @parameterized.product(
+      swizzle=(64, 128),
+      k=(128, 256, 384),
+      collective=(False, True),
+  )
+  def test_tcgen05_mma_f8_instr_k_decomposition(self, swizzle, k, collective):
+    m = n = 128
+    n_collective = n * (2 if collective else 1)
+    i32 = ir.IntegerType.get_signless(32)
+    self.module.operation.attributes["mosaic_gpu.arch_major"] = (
+        ir.IntegerAttr.get(i32, 10)
+    )
+    self.module.operation.attributes["mosaic_gpu.arch_minor"] = (
+        ir.IntegerAttr.get(i32, 7)
+    )
+    with self.kernel():
+      f8 = ir.Float8E4M3FNType.get()
+      smem = mgpu_utils.smem()
+
+      def tiled_ref(shape):
+        tiled_shape = mgpu_utils.tile_shape(shape, (8, swizzle))
+        ref = undefs(ir.MemRefType.get(tiled_shape, f8, memory_space=smem))
+        return ref
+
+      tcgen05.mma(
+          tcgen05.TMEMRef(
+              arith.constant(i32, 0),
+              (m, n_collective),
+              ir.F32Type.get(),
+              tcgen05.tmem_default_layout(packing=1),
+          ),
+          tiled_ref((m, k)),
+          mgpu_utils.memref_transpose(tiled_ref((n, k)), (1, 0, 3, 2)),
+          a_swizzle=swizzle,
+          b_swizzle=swizzle,
+          collective=collective,
+      )
+    self.assertTrue(self.module.operation.verify())
+
+    # Bit 29 of the instruction descriptor selects K=64 (instead of K=32).
+    instr_ks = []
+    for op in self.find_ops(llvm.InlineAsmOp):
+      if "tcgen05.mma" in op.asm_string.value:
+        idesc = op.operands[3].owner.literal_value & 0xFFFFFFFF
+        instr_ks.append(64 if (idesc >> 29) & 1 else 32)
+    self.assertEqual(instr_ks, [64] * (k // 64))
 
 
 if hp is not None:

@@ -262,6 +262,38 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       with self.assertRaises(NotImplementedError):
         f_bad.lower(x_z)
 
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_unreduced_reshard_squeezes_without_reduce(self, mesh):
+    np_inp = np.arange(8, dtype=np.float32).reshape(2, 4)
+    u = jax.reshard(
+        jax.device_put(np_inp, P(None, None)), P(None, None, unreduced={'x'})
+    )
+
+    @jax.jit
+    def f(a):
+      return jax.reshard(a, P('x', None))
+
+    hlo = f.lower(u).as_text()
+    self.assertIn('stablehlo.reshape', hlo)
+    self.assertIn('stablehlo.reduce_scatter', hlo)
+    self.assertNotIn('stablehlo.reduce(', hlo)
+    self.assertArraysEqual(f(u), np_inp)
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_reduce_squeezes_size_one_shard(self, mesh):
+    np_inp = np.arange(8, dtype=np.float32).reshape(2, 4)
+    arr = jax.device_put(np_inp, P('x', 'y'))
+
+    @jax.jit
+    def f(a):
+      return lax.reduce_sum(a, axes=(0,))
+
+    hlo = f.lower(arr).as_text()
+    self.assertIn('stablehlo.reshape', hlo)
+    self.assertIn('stablehlo.all_reduce', hlo)
+    self.assertNotIn('stablehlo.reduce(', hlo)
+    self.assertArraysEqual(f(arr), np.sum(np_inp, axis=0))
+
   @jtu.with_explicit_mesh((2, 2), ('m', 'e'))
   def test_manual_collectives_under_partial_shard_map(self, mesh):
     np_x = np.arange(16, dtype=np.float32).reshape(2, 8)
@@ -2706,6 +2738,7 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     lowered_text = f_arrays.lower(x, y).as_text()
     self.assertIn('sdy.manual_computation', lowered_text)
     self.assertIn('stablehlo.optimization_barrier', lowered_text)
+    self.assertIn(': tensor<2x2xf32>, tensor<2x4xf32>', lowered_text)
 
     out = f_arrays(x, y)
     self.assertEqual(out.sharding, expected.sharding)
@@ -2735,11 +2768,47 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       exp_tok = f_token(x)
 
     tok_lowered_text = f_token.lower(x).as_text()
+    self.assertIn('sdy.manual_computation', tok_lowered_text)
     self.assertIn('stablehlo.optimization_barrier', tok_lowered_text)
-    self.assertNotIn('sdy.manual_computation', tok_lowered_text)
+    self.assertIn(': !stablehlo.token, tensor<2x2xf32>', tok_lowered_text)
     out_tok = f_token(x)
     self.assertEqual(out_tok.sharding, exp_tok.sharding)
     self.assertAllClose(out_tok, exp_tok)
+
+    ref_aval = jax._src.state.types.AbstractRef(
+        jax._src.core.ShapedArray((4,), np.float32))
+    with self.assertRaisesRegex(
+        NotImplementedError, 'Partitioning rule for `optimization_barrier`'):
+      jax._src.lax.lax._optimization_barrier_collective_rule([ref_aval], [])
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_remat_prevent_cse(self, mesh):
+    np_x = np.arange(16, dtype=np.float32).reshape(4, 4) / 16.0
+    np_y = (np.arange(16, dtype=np.float32).reshape(4, 4) + 1.0) / 16.0
+    x = jax.device_put(np_x, P('x', 'y'))
+    y = jax.device_put(np_y, P('x', None))
+
+    @functools.partial(remat, prevent_cse=True)
+    def step(a, b):
+      return jnp.sin(a) * jnp.cos(b)
+
+    def loss(a, b):
+      return step(a, b).sum()
+
+    grad_fn = jax.jit(jax.grad(loss, argnums=(0, 1)))
+    with mesh.jax_partitioning(False):
+      exp_gx, exp_gy = grad_fn(x, y)
+
+    lowered_text = grad_fn.lower(x, y).as_text()
+    self.assertEqual(lowered_text.count('stablehlo.optimization_barrier'), 1)
+    self.assertIn(
+        ': tensor<2x2xf32>, tensor<2x4xf32>, tensor<2x2xf32>', lowered_text)
+
+    out_gx, out_gy = grad_fn(x, y)
+    self.assertEqual(out_gx.sharding, exp_gx.sharding)
+    self.assertEqual(out_gy.sharding, exp_gy.sharding)
+    self.assertAllClose(out_gx, exp_gx)
+    self.assertAllClose(out_gy, exp_gy)
 
   @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
   def test_device_put_passthrough(self, mesh):
@@ -2932,6 +3001,75 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
         )
       else:
         self.assertArraysEqual(out_leaf, exp_leaf)
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_custom_vmap(self, mesh):
+    x = jax.device_put(
+        np.arange(16, dtype=np.float32).reshape(4, 4), P('x', 'y')
+    )
+
+    @jax.custom_batching.custom_vmap
+    def f(a):
+      return jnp.sum(a * 2.0, axis=-1)
+
+    @f.def_vmap
+    def f_vmap(axis_size, in_batched, a):
+      del axis_size
+      (batched,) = in_batched
+      if not batched:
+        return f(a), False
+      return jnp.sum(a * 2.0, axis=-1), True
+
+    @jax.jit
+    def call_direct(a):
+      return f(a)
+
+    @jax.jit
+    def call_vmapped(a):
+      return jax.vmap(f)(a)
+
+    @jax.jit
+    def call_jvp(a):
+      return jax.jvp(f, (a,), (jnp.ones_like(a),))
+
+    for fn in (call_direct, call_vmapped):
+      with mesh.jax_partitioning(False):
+        self.assertNotIn('sdy.manual_computation', fn.lower(x).as_text())
+        expected = fn(x)
+      self.assertIn('sdy.manual_computation', fn.lower(x).as_text())
+      out = fn(x)
+      self.assertEqual(out.sharding, expected.sharding)
+      self.assertArraysEqual(out, expected)
+
+    with mesh.jax_partitioning(False):
+      self.assertNotIn('sdy.manual_computation', call_jvp.lower(x).as_text())
+      exp_p, exp_t = call_jvp(x)
+    self.assertIn('sdy.manual_computation', call_jvp.lower(x).as_text())
+    out_p, out_t = call_jvp(x)
+    self.assertEqual(out_p.sharding, exp_p.sharding)
+    self.assertEqual(out_t.sharding, exp_t.sharding)
+    self.assertArraysEqual(out_p, exp_p)
+    self.assertArraysEqual(out_t, exp_t)
+
+    x_seq = jax.device_put(
+        np.arange(32, dtype=np.float32).reshape(2, 4, 4), P(None, 'x', 'y')
+    )
+
+    @jax.jit
+    def call_seq_vmap(a):
+      return jax.vmap(jax.custom_batching.sequential_vmap(jnp.sin))(a)
+
+    with mesh.jax_partitioning(False):
+      self.assertNotIn(
+          'sdy.manual_computation', call_seq_vmap.lower(x_seq).as_text()
+      )
+      exp_seq = call_seq_vmap(x_seq)
+    self.assertIn(
+        'sdy.manual_computation', call_seq_vmap.lower(x_seq).as_text()
+    )
+    out_seq = call_seq_vmap(x_seq)
+    self.assertEqual(out_seq.sharding, exp_seq.sharding)
+    self.assertArraysEqual(out_seq, exp_seq)
 
 
 if __name__ == '__main__':

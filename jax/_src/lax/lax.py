@@ -67,7 +67,6 @@ from jax._src.lax.utils import (
   input_dtype, dtype_to_string, standard_multi_result_abstract_eval,
   standard_primitive, standard_abstract_eval)
 from jax._src.core import typeof, getu, getr, stage_p
-from jax._src.lib import jaxlib_extension_version, xla_version
 from jax._src.lib.mlir import ir
 from jax._src.lib.mlir.dialects import chlo
 from jax._src.lib.mlir.dialects import hlo
@@ -2704,11 +2703,6 @@ class DotAlgorithmPreset(enum.Enum):
           DotAlgorithmPreset.F8E4M3FN_F8E4M3FN_F32_X3
           | DotAlgorithmPreset.F8E4M3FN_F8E4M3FN_F32_X4
       ):
-        if jaxlib_extension_version < 514:
-          raise ValueError(
-              f"The dot algorithm '{self}' requires jaxlib_extension_version "
-              '>= 514.'
-          )
         f8 = ir.Float8E4M3FNType.get()
         num_ops = (
             3 if self == DotAlgorithmPreset.F8E4M3FN_F8E4M3FN_F32_X3 else 4
@@ -5045,7 +5039,7 @@ ad.defjvp2(
 )
 
 def _exp2_lower(ctx, x, accuracy):
-  if ctx.is_forward_compat() or xla_version < 80:
+  if ctx.is_forward_compat():
     x_aval, = ctx.avals_in
     log2 = mlir.ir_constant(np.array(np.log(2), x_aval.dtype))
     log2 = mlir.broadcast_in_dim(ctx, log2, x_aval, broadcast_dimensions=())
@@ -5068,7 +5062,7 @@ log2_p = standard_unop(_float | _complex, 'log2')
 ad.defjvp(log2_p, lambda g, x, **kwargs: div(g, mul(x, log(_const(x, 2)))))
 
 def _log2_lower(ctx, x, accuracy):
-  if ctx.is_forward_compat() or xla_version < 80:
+  if ctx.is_forward_compat():
     x_aval, = ctx.avals_in
     log_x = hlo.log(x, result_accuracy=accuracy_attr(accuracy))
     if np.issubdtype(x_aval.dtype, np.complexfloating):
@@ -5288,8 +5282,9 @@ ad.defjvp(asin_p, lambda g, x: mul(g, rsqrt(one_minus_square(x))))
 
 
 def _asin_lowering(ctx, x, **params):
-  use_chlo = jaxlib_extension_version >= 512 and not ctx.is_forward_compat()
-  if use_chlo or dtypes.issubdtype(ctx.avals_in[0].dtype, np.complexfloating):
+  if not ctx.is_forward_compat() or dtypes.issubdtype(
+      ctx.avals_in[0].dtype, np.complexfloating
+  ):
     return _nary_lower_hlo(chlo.asin, ctx, x, **params)
   def _asin_real(x):
     one = _const(x, 1)
@@ -5660,12 +5655,13 @@ def _polynomial_jvp(primals, tangents, *, unroll=None):
   dot_x, *dot_coeffs = tangents
   kwargs = {} if unroll is None else {'unroll': unroll}
   y = polynomial_p.bind(x, *coeffs, **kwargs)
-  dot_y = ad.Zero(core.typeof(y).to_tangent_aval())
+  y_aval = core.typeof(y)
+  dot_y: Any = ad.Zero(y_aval.to_tangent_aval())
 
   if not isinstance(dot_x, ad.Zero):
     deriv_coeffs = [mul(_const(c, k), c) for k, c in enumerate(coeffs[1:], 1)]
     dy_dx = polynomial(x, deriv_coeffs, unroll=unroll)
-    dot_y = ad.add_tangents(dot_y, mul(dot_x, dy_dx))
+    dot_y = mul(dot_x, dy_dx)
 
   if any(not isinstance(dc, ad.Zero) for dc in dot_coeffs):
     concrete_dot_coeffs = [
@@ -5673,7 +5669,10 @@ def _polynomial_jvp(primals, tangents, *, unroll=None):
         for c, dc in zip(coeffs, dot_coeffs)
     ]
     dy_dc = polynomial(x, concrete_dot_coeffs, unroll=unroll)
-    dot_y = ad.add_tangents(dot_y, dy_dc)
+    dot_y = dy_dc if isinstance(dot_y, ad.Zero) else add(dot_y, dy_dc)
+
+  if not isinstance(dot_y, ad.Zero):
+    dot_y = _maybe_broadcast(y_aval.shape, dot_y, y_aval.sharding)
 
   return y, dot_y
 
@@ -6032,9 +6031,7 @@ def _mulhi_u64_hlo(ctx, lhs, rhs, u64_aval):
 
 
 def _mulhi_lower(ctx, x, y):
-  # HloFunctionImporter (used by ShardyXLA) added HloOpcode::kMulhi support in
-  # xla_version 84; decompose to StableHLO on older jaxlib or forward-compat.
-  if not ctx.is_forward_compat() and xla_version >= 84:
+  if not ctx.is_forward_compat():
     return _nary_lower_hlo(chlo.mulhi, ctx, x, y)
   aval_out, = ctx.avals_out
   dtype = aval_out.dtype
@@ -6123,11 +6120,7 @@ def _fma_transpose(ct, a, b, c):
 
 
 def _fma_lower(ctx, a, b, c):
-  if jaxlib_extension_version < 515:
-    raise NotImplementedError(
-        'lax.fma requires jaxlib_extension_version >= 515.'
-    )
-  return _nary_lower_hlo(hlo.fma, ctx, a, b, c)  # pyrefly: ignore[missing-attribute]
+  return _nary_lower_hlo(hlo.fma, ctx, a, b, c)
 
 
 fma_p = standard_naryop([_float, _float, _float], 'fma')
@@ -6141,11 +6134,11 @@ def _muladd_hlo(x, y, z):
 
 
 def _fmuladd_lower(ctx, a, b, c, *, native_dtypes):
-  if jaxlib_extension_version < 515 or ctx.is_forward_compat():
+  if ctx.is_forward_compat():
     return _nary_lower_hlo(_muladd_hlo, ctx, a, b, c)
   aval_out, = ctx.avals_out
   if aval_out.dtype in native_dtypes:
-    return _nary_lower_hlo(hlo.fma, ctx, a, b, c)  # pyrefly: ignore[missing-attribute]
+    return _nary_lower_hlo(hlo.fma, ctx, a, b, c)
   f32_type = mlir.aval_to_ir_type(
       ctx.module_context, aval_out.update(dtype=np.dtype(np.float32))
   )
@@ -6153,7 +6146,7 @@ def _fmuladd_lower(ctx, a, b, c, *, native_dtypes):
   return _nary_lower_hlo(
       lambda x, y, z: hlo.convert(
           out_type,
-          hlo.fma(  # pyrefly: ignore[missing-attribute]
+          hlo.fma(
               hlo.convert(f32_type, x),
               hlo.convert(f32_type, y),
               hlo.convert(f32_type, z),
@@ -10805,7 +10798,10 @@ def _unary_reduce_lower(reducer, unit_factory, ctx, x, *, axes, **kwargs):
     s = reducer is hlo.AddOp
     return _lower_ordered(ctx, reduction_order, partial(_linear_reduce, add if s else max, unit_factory, axes=axes),
                           dict(axes=axes, op='sum' if s else 'max'), x)
-  aval_out, = ctx.avals_out
+  (aval_in,), (aval_out,) = ctx.avals_in, ctx.avals_out
+  if all(core.definitely_equal(aval_in.shape[a], 1) for a in axes):
+    out = mlir.reshape(ctx, x, aval_out) if axes else x
+    return [mlir.lower_with_sharding_in_types(ctx, out, aval_out)]
   dtype = aval_out.dtype
   out_type = mlir.aval_to_ir_type(ctx.module_context, aval_out)
   op = hlo.ReduceOp([out_type], [x],
@@ -12244,8 +12240,10 @@ def _optimization_barrier_lowering_rule(ctx, *args):
   return treedef.unflatten(out)
 
 def _optimization_barrier_collective_rule(in_avals, out_avals):
-  if not all(isinstance(a, core.ShapedArray) for a in in_avals):
-    return None
+  for a in in_avals:
+    if not isinstance(a, (core.ShapedArray, core.AbstractToken)):
+      raise NotImplementedError(
+          f'Partitioning rule for `optimization_barrier` does not support {a}.')
   return mlir.PartitioningRule()
 
 mlir.register_lowering(

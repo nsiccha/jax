@@ -35,6 +35,8 @@ limitations under the License.
 
 #include "xla/backends/gpu/ffi.h"
 #include "xla/backends/gpu/runtime/command_buffer_requests.h"
+#include "xla/ffi/api/kernel_api.h"
+#include "xla/ffi/api/kernel_c_api.h"
 #include "xla/ffi/api/record_api.h"
 #include "xla/ffi/api/record_c_api.h"
 #include "xla/ffi/ffi.h"
@@ -45,7 +47,6 @@ limitations under the License.
 // Required for absl::c_find_if.
 // NOLINTNEXTLINE(misc-include-cleaner)
 #include "absl/algorithm/container.h"
-#include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
@@ -290,15 +291,16 @@ absl::StatusOr<ModuleImage*> GetModuleImage(
   return it->second.get();
 }
 
-absl::StatusOr<float> Benchmark(gpuStream_t stream, KernelCall& kernel_call,
-                                void** buffers, int num_iterations) {
+absl::StatusOr<float> Benchmark(gpuStream_t stream,
+                                absl::FunctionRef<absl::Status()> launch,
+                                int num_iterations) {
   gpuEvent_t start, stop;
   GPU_RETURN_IF_ERROR(gpuEventCreate(&start, /*Flags=*/GPU_EVENT_DEFAULT));
   GPU_RETURN_IF_ERROR(gpuEventCreate(&stop, /*Flags=*/GPU_EVENT_DEFAULT));
-  JAX_RETURN_IF_ERROR(kernel_call.Launch(stream, buffers));  // Warm-up.
+  JAX_RETURN_IF_ERROR(launch());  // Warm-up.
   GPU_RETURN_IF_ERROR(gpuEventRecord(start, stream));
   for (int i = 0; i < num_iterations; ++i) {
-    JAX_RETURN_IF_ERROR(kernel_call.Launch(stream, buffers));
+    JAX_RETURN_IF_ERROR(launch());
   }
   GPU_RETURN_IF_ERROR(gpuEventRecord(stop, stream));
   GPU_RETURN_IF_ERROR(gpuEventSynchronize(stop));
@@ -355,8 +357,9 @@ absl::StatusOr<KernelCall*> GetKernelCall(std::string_view opaque,
       JAX_ASSIGN_OR_RETURN(
           AutotunedKernelCall autotuned_call,
           AutotunedKernelCall::FromProto(proto.autotuned_kernel_call()));
-      return AutotunedKernelCall::Autotune(std::move(autotuned_call), stream,
-                                           buffers);
+      return AutotunedKernelCall::Autotune(
+          std::move(autotuned_call), stream, buffers,
+          [&](KernelCall& call) { return call.Launch(stream, buffers); });
     } else {
       return absl::InvalidArgumentError("Unknown kernel call type.");
     }
@@ -421,7 +424,7 @@ class ModuleImage {
     {
       absl::ReaderMutexLock reader_lock(mutex_);
       auto it = functions_.find(context);
-      if (ABSL_PREDICT_TRUE(it != functions_.end())) {
+      if (it != functions_.end()) [[likely]] {
         return it->second;
       }
     }
@@ -476,7 +479,7 @@ class ModuleImage {
         &shared_optin, GPU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
         device));
 
-    if (shared_mem_bytes_ > shared_optin) {
+    if (std::cmp_greater(shared_mem_bytes_, shared_optin)) {
       return absl::InvalidArgumentError(absl::StrFormat(
           "Shared memory requested (%d b) exceeds device resources (%d b).",
           shared_mem_bytes_, shared_optin));
@@ -583,7 +586,7 @@ Kernel::Kernel(std::string kernel_name, uint32_t num_warps, uint32_t num_ctas,
       module_image_(module_image) {}
 
 absl::StatusOr<gpuFunction_t> Kernel::GetFunction(gpuStream_t stream) {
-  if (ABSL_PREDICT_FALSE(module_image_ == nullptr)) {
+  if (module_image_ == nullptr) [[unlikely]] {
     JAX_ASSIGN_OR_RETURN(module_image_,
                          GetModuleImage(kernel_name_, shared_mem_bytes_, ptx_,
                                         compute_capability_));
@@ -620,16 +623,16 @@ absl::Status Kernel::Launch(gpuStream_t stream, uint32_t grid[3],
   launch_attrs[1].value.clusterSchedulingPolicyPreference =
       CU_CLUSTER_SCHEDULING_POLICY_SPREAD;
   CUlaunchConfig launch_config = {
-      /*gridDimX=*/grid[0] * num_ctas_,
-      /*gridDimY=*/grid[1],
-      /*gridDimZ=*/grid[2],
-      /*blockDimX=*/block_dim_x_,
-      /*blockDimY=*/1,
-      /*blockDimZ=*/1,
-      /*sharedMemBytes=*/shared_mem_bytes_,
-      /*hStream=*/stream,
-      /**attrs=*/launch_attrs,
-      /*numAttrs=*/2,
+      .gridDimX = grid[0] * num_ctas_,
+      .gridDimY = grid[1],
+      .gridDimZ = grid[2],
+      .blockDimX = block_dim_x_,
+      .blockDimY = 1,
+      .blockDimZ = 1,
+      .sharedMemBytes = shared_mem_bytes_,
+      .hStream = stream,
+      .attrs = launch_attrs,
+      .numAttrs = 2,
   };
   return JAX_AS_STATUS(
       cuLaunchKernelEx(&launch_config, kernel, params, /*extra=*/nullptr));
@@ -939,26 +942,50 @@ absl::Status EncodeTmaDescriptorTiled(
 }
 #endif  // defined(JAX_GPU_CUDA)
 
-template <typename OnArrayFn, typename OnHostValueFn>
-absl::Status PackParameters(absl::Span<const KernelCall::Parameter> parameters,
-                            void** buffers, std::deque<GpuTensorMap>* tma_maps,
-                            OnArrayFn&& on_array,
-                            OnHostValueFn&& on_host_value) {
+XLA_FFI_LaunchDims GetLaunchDims(const Kernel& kernel, const uint32_t grid[3]) {
+  const uint32_t num_ctas = kernel.num_ctas();
+  return XLA_FFI_LaunchDims{
+      .grid = {static_cast<int32_t>(grid[0] * num_ctas),
+               static_cast<int32_t>(grid[1]), static_cast<int32_t>(grid[2])},
+      .block = {static_cast<int32_t>(kernel.block_dim_x()), 1, 1},
+      .cluster = num_ctas > 1
+                     ? XLA_FFI_Dim3{static_cast<int32_t>(num_ctas), 1, 1}
+                     : XLA_FFI_Dim3{0, 0, 0},
+  };
+}
+
+// Packs `parameters` into kernel args. If `stream` is set, also zeroes the
+// arrays that request it. Host values point into `parameters` and `*tma_maps`,
+// so both must outlive the returned args.
+absl::StatusOr<std::vector<::xla::ffi::KernelArg>> PackKernelArgs(
+    absl::Span<const KernelCall::Parameter> parameters, void** buffers,
+    std::deque<GpuTensorMap>* tma_maps, std::optional<gpuStream_t> stream) {
+  std::vector<::xla::ffi::KernelArg> kernel_args;
+  // +2 accounts for the global scratch buffer and the profiling buffer.
+  kernel_args.reserve(parameters.size() + 2);
   for (size_t i = 0; i < parameters.size(); ++i) {
     const KernelCall::Parameter& param = parameters[i];
     if (std::holds_alternative<KernelCall::Parameter::Array>(param.value)) {
       const auto& array = std::get<KernelCall::Parameter::Array>(param.value);
-      void*& ptr = *(buffers++);
+      void* ptr = *(buffers++);
       auto cu_ptr = reinterpret_cast<gpuDevicePtr_t>(ptr);
 
-      if (ABSL_PREDICT_FALSE((array.ptr_divisibility != 0) &&
-                             ((size_t)cu_ptr % array.ptr_divisibility != 0))) {
+      if ((array.ptr_divisibility != 0) &&
+          ((size_t)cu_ptr % array.ptr_divisibility != 0)) [[unlikely]] {
         return absl::InvalidArgumentError(
             absl::StrFormat("Parameter %zu (%zu) is not divisible by %d.", i,
                             (size_t)ptr, array.ptr_divisibility));
       }
 
-      JAX_RETURN_IF_ERROR(on_array(array, ptr));
+      if (array.bytes_to_zero > 0) {
+        if (!stream.has_value()) {
+          return absl::InternalError(absl::StrFormat(
+              "Parameter %zu requests zeroing but no stream was provided.", i));
+        }
+        GPU_RETURN_IF_ERROR(
+            gpuMemsetD8Async(cu_ptr, 0, array.bytes_to_zero, *stream));
+      }
+      kernel_args.push_back(::xla::ffi::DevicePointer{ptr});
     } else if (std::holds_alternative<KernelCall::Parameter::TmaDescriptor>(
                    param.value)) {
       void* base_ptr = *(buffers++);
@@ -966,13 +993,16 @@ absl::Status PackParameters(absl::Span<const KernelCall::Parameter> parameters,
           std::get<KernelCall::Parameter::TmaDescriptor>(param.value);
       GpuTensorMap& map = tma_maps->emplace_back();
       ABSL_RETURN_IF_ERROR(EncodeTmaDescriptorTiled(desc, base_ptr, &map));
-      on_host_value(&map, sizeof(GpuTensorMap));
+      kernel_args.push_back(::xla::ffi::HostValue{&map, sizeof(GpuTensorMap)});
     } else {
-      std::visit([&](const auto& arg) { on_host_value(&arg, sizeof(arg)); },
-                 param.value);
+      std::visit(
+          [&](const auto& arg) {
+            kernel_args.push_back(::xla::ffi::HostValue{&arg, sizeof(arg)});
+          },
+          param.value);
     }
   }
-  return absl::OkStatus();
+  return kernel_args;
 }
 
 }  // namespace
@@ -982,25 +1012,10 @@ absl::Status KernelCall::Initialize(gpuStream_t stream) {
 }
 
 absl::Status KernelCall::Launch(gpuStream_t stream, void** buffers) {
-  std::vector<void*> params;
-  // +2 accounts for the global scratch buffer and the profiling buffer.
-  params.reserve(parameters_.size() + 2);
   // params holds pointers into this container; deque guarantees stability.
   std::deque<GpuTensorMap> tma_maps;
-  JAX_RETURN_IF_ERROR(PackParameters(
-      parameters_, buffers, &tma_maps,
-      [&](const Parameter::Array& array, void*& ptr) -> absl::Status {
-        if (array.bytes_to_zero > 0) {
-          GPU_RETURN_IF_ERROR(
-              gpuMemsetD8Async(reinterpret_cast<gpuDevicePtr_t>(ptr), 0,
-                               array.bytes_to_zero, stream));
-        }
-        params.push_back(&ptr);
-        return absl::OkStatus();
-      },
-      [&](const void* ptr, size_t /*size*/) {
-        params.push_back(const_cast<void*>(ptr));
-      }));
+  JAX_ASSIGN_OR_RETURN(std::vector<::xla::ffi::KernelArg> kernel_args,
+                       PackKernelArgs(parameters_, buffers, &tma_maps, stream));
   // Allocate per-CTA global scratch buffer if required by the kernel, e.g. for
   // TMA descriptors.
   gpuDevicePtr_t global_scratch = 0;
@@ -1009,10 +1024,9 @@ absl::Status KernelCall::Launch(gpuStream_t stream, void** buffers) {
     const uint64_t grid_size =
         static_cast<uint64_t>(grid_[0]) * grid_[1] * grid_[2];
     const uint64_t num_ctas = kernel_.num_ctas();
-    if (ABSL_PREDICT_FALSE(grid_size != 0 && num_ctas != 0 &&
-                           per_cta_scratch >
-                               std::numeric_limits<uint64_t>::max() /
-                                   grid_size / num_ctas)) {
+    if (grid_size != 0 && num_ctas != 0 &&
+        per_cta_scratch > std::numeric_limits<uint64_t>::max() / grid_size /
+                              num_ctas) [[unlikely]] {
       return absl::InvalidArgumentError(
           "Triton global scratch buffer size overflow.");
     }
@@ -1031,19 +1045,27 @@ absl::Status KernelCall::Launch(gpuStream_t stream, void** buffers) {
   };
   if (global_scratch != 0 && kernel_.global_scratch_align().has_value()) {
     const uint32_t align = *kernel_.global_scratch_align();
-    if (ABSL_PREDICT_FALSE(align > 1 &&
-                           ((uintptr_t)global_scratch % align != 0))) {
+    if (align > 1 && ((uintptr_t)global_scratch % align != 0)) [[unlikely]] {
       return absl::InternalError(absl::StrFormat(
           "Triton global scratch buffer (%p) is not aligned to %u bytes.",
           (void*)global_scratch, align));
     }
   }
-  // Alive until kernel_.Launch returns.
-  void* global_scratch_ptr = reinterpret_cast<void*>(global_scratch);
-  params.push_back(&global_scratch_ptr);
-  void* profiling_buffer = nullptr;  // Alive until kernel_.Launch returns.
-  params.push_back(&profiling_buffer);
+  kernel_args.push_back(
+      ::xla::ffi::DevicePointer{reinterpret_cast<void*>(global_scratch)});
+  kernel_args.push_back(::xla::ffi::DevicePointer{nullptr});  // Profiling.
 
+  // params holds pointers into kernel_args, which is not resized below.
+  std::vector<void*> params;
+  params.reserve(kernel_args.size());
+  for (auto& arg : kernel_args) {
+    if (auto* dev_ptr = std::get_if<::xla::ffi::DevicePointer>(&arg)) {
+      params.push_back(&dev_ptr->ptr);
+    } else {
+      params.push_back(
+          const_cast<void*>(std::get<::xla::ffi::HostValue>(arg).ptr));
+    }
+  }
   return kernel_.Launch(stream, grid_, params.data());
 }
 
@@ -1059,19 +1081,11 @@ absl::Status KernelCall::Record(gpuStream_t stream, void** buffers,
     }
   }
 
-  std::vector<::xla::ffi::KernelArg> kernel_args;
-  kernel_args.reserve(parameters_.size() + 2);
   // kernel_args holds pointers into this container; deque guarantees stability.
   std::deque<GpuTensorMap> tma_maps;
-  JAX_RETURN_IF_ERROR(PackParameters(
-      parameters_, buffers, &tma_maps,
-      [&](const Parameter::Array& /*array*/, void*& ptr) -> absl::Status {
-        kernel_args.push_back(::xla::ffi::DevicePointer{ptr});
-        return absl::OkStatus();
-      },
-      [&](const void* ptr, size_t size) {
-        kernel_args.push_back(::xla::ffi::HostValue{ptr, size});
-      }));
+  JAX_ASSIGN_OR_RETURN(
+      std::vector<::xla::ffi::KernelArg> kernel_args,
+      PackKernelArgs(parameters_, buffers, &tma_maps, /*stream=*/std::nullopt));
 
   // global_scratch_ptr and profiling_buffer.
   kernel_args.push_back(::xla::ffi::DevicePointer{nullptr});
@@ -1080,16 +1094,7 @@ absl::Status KernelCall::Record(gpuStream_t stream, void** buffers,
   switch (record_ctx.action()) {
     case ::xla::ffi::RecordAction::kCreate: {
       JAX_ASSIGN_OR_RETURN(gpuFunction_t fn, kernel_.GetFunction(stream));
-      uint32_t num_ctas = kernel_.num_ctas();
-      XLA_FFI_LaunchDims dims{
-          /*grid=*/{static_cast<int32_t>(grid_[0] * num_ctas),
-                    static_cast<int32_t>(grid_[1]),
-                    static_cast<int32_t>(grid_[2])},
-          /*block=*/{static_cast<int32_t>(kernel_.block_dim_x()), 1, 1},
-          /*cluster=*/num_ctas > 1
-              ? XLA_FFI_Dim3{static_cast<int32_t>(num_ctas), 1, 1}
-              : XLA_FFI_Dim3{0, 0, 0},
-      };
+      XLA_FFI_LaunchDims dims = GetLaunchDims(kernel_, grid_);
       return record_ctx
           .CreateLaunch(
               kernel_.kernel_name().c_str(), reinterpret_cast<const void*>(fn),
@@ -1185,7 +1190,8 @@ jax_triton::TritonAutotunedKernelCall AutotunedKernelCall::ToProto() const {
 }
 
 /*static*/ absl::StatusOr<KernelCall> AutotunedKernelCall::Autotune(
-    AutotunedKernelCall kernel_call, gpuStream_t stream, void** buffers) {
+    AutotunedKernelCall kernel_call, gpuStream_t stream, void** buffers,
+    absl::FunctionRef<absl::Status(KernelCall&)> launch) {
   // Ensure a valid context for driver calls that don't take the stream.
   // gpuContext_t context;
   // GPU_RETURN_IF_ERROR(gpuStreamGetCtx(stream, &context));
@@ -1229,8 +1235,9 @@ jax_triton::TritonAutotunedKernelCall AutotunedKernelCall::ToProto() const {
       configs_to_skip.insert(&config);
       continue;
     }
-    JAX_ASSIGN_OR_RETURN(float t,
-                         Benchmark(stream, config.kernel_call, buffers, 1));
+    JAX_ASSIGN_OR_RETURN(
+        float t,
+        Benchmark(stream, [&] { return launch(config.kernel_call); }, 1));
     LOG(INFO) << config.description << ", ran 1 iter in " << t << " ms";
     best = std::min(best, t);
   }
@@ -1254,7 +1261,9 @@ jax_triton::TritonAutotunedKernelCall AutotunedKernelCall::ToProto() const {
     }
 
     JAX_ASSIGN_OR_RETURN(
-        float t, Benchmark(stream, config.kernel_call, buffers, timed_iters));
+        float t,
+        Benchmark(
+            stream, [&] { return launch(config.kernel_call); }, timed_iters));
     LOG(INFO) << config.description << ", ran " << timed_iters << " iters in "
               << t << " ms";
 
@@ -1330,7 +1339,7 @@ static absl::StatusOr<KernelCall*> ResolveKernelCall(
   KernelCall* kernel_call =
       instantiate_result->cached_kernel_call.load(std::memory_order_acquire);
 
-  if (ABSL_PREDICT_FALSE(kernel_call == nullptr)) {
+  if (kernel_call == nullptr) [[unlikely]] {
     // Creates the KernelCall using GetOrCreateKernelCall so that results are
     // cached.
     auto create_kernel_call = [&]() -> absl::StatusOr<KernelCall> {
@@ -1346,8 +1355,9 @@ static absl::StatusOr<KernelCall*> ResolveKernelCall(
                   instantiate_result->proto.autotuning_kernel_candidates()));
           // The returned KernelCall is fully compiled down to machine code, and
           // thus ready to be executed.
-          return AutotunedKernelCall::Autotune(std::move(autotuned_call),
-                                               stream, buffers);
+          return AutotunedKernelCall::Autotune(
+              std::move(autotuned_call), stream, buffers,
+              [&](KernelCall& call) { return call.Launch(stream, buffers); });
         }
         default:
           return absl::InvalidArgumentError("Unknown kernel call type.");

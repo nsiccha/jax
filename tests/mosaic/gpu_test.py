@@ -2065,7 +2065,9 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
   @parameterized.product(
       lhs_transpose=(False, True),
       rhs_transpose=(False, True),
-      in_jax_dtype=(jnp.float16, jnp.bfloat16, jnp.float8_e5m2, jnp.float8_e4m3fn),  # TODO(apaszke): f32
+      # TODO(apaszke): f32 with M- or N-fastest operands (K-fastest f32 is
+      # covered by test_mma_basic_tf32).
+      in_jax_dtype=(jnp.float16, jnp.bfloat16, jnp.float8_e5m2, jnp.float8_e4m3fn),
       out_jax_dtype=(jnp.float16, jnp.float32,),
       m=(64, 128,),  # TODO(apaszke): 64, 192, 256
       n=(64, 128, 192, 224, 256, 512),
@@ -2089,6 +2091,35 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         lhs_transpose_tiles=False,
         rhs_transpose_tiles=False,
     )
+
+  def test_mma_basic_tf32(self):
+    # MMA only supports K-fastest f32 operands.
+    self._basic_mma_test(
+        m=128,
+        n=128,
+        k_steps=2,  # Reducing to 1 can be helpful while debugging.
+        swizzle=128,
+        lhs_transpose=False,
+        rhs_transpose=True,
+        in_jax_dtype=jnp.float32,
+        out_jax_dtype=jnp.float32,
+    )
+
+  @parameterized.parameters((True, True), (False, False), (True, False))
+  def test_mma_mn_fastest_f32_unsupported(self, lhs_transpose, rhs_transpose):
+    with self.assertRaisesRegex(
+        NotImplementedError, "only supports K-fastest operands"
+    ):
+      self._basic_mma_test(
+          m=128,
+          n=128,
+          k_steps=1,
+          swizzle=128,
+          lhs_transpose=lhs_transpose,
+          rhs_transpose=rhs_transpose,
+          in_jax_dtype=jnp.float32,
+          out_jax_dtype=jnp.float32,
+      )
 
   @parameterized.product(
       lhs_transpose=(False, True),
@@ -2155,6 +2186,19 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         swizzle=None,
         k_steps=2,  # Reducing to 1 can be helpful while debugging.
         **kwargs,
+    )
+
+  @parameterized.product(n=(8, 24, 40), swizzle=(64, 128))
+  def test_mma_fp8_n_multiple_of_8(self, n, swizzle):
+    self._basic_mma_test(
+        m=128,
+        n=n,
+        k_steps=2,
+        swizzle=swizzle,
+        lhs_transpose=False,
+        rhs_transpose=True,
+        in_jax_dtype=jnp.float8_e4m3fn,
+        out_jax_dtype=jnp.float32,
     )
 
   def _basic_mma_test(
@@ -2233,6 +2277,9 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
     x = self.prng.uniform(-1, 1, x_shape).astype(in_jax_dtype)
     y_shape = (n, k) if rhs_transpose else (k, n)
     y = self.prng.uniform(-1, 1, y_shape).astype(in_jax_dtype)
+    if in_jax_dtype == jnp.float32:
+      # The MMA computes with TF32, so the inputs are exact in TF32.
+      x, y = (np.asarray(jax.lax.reduce_precision(a, 8, 10)) for a in (x, y))
     out_shape = jax.ShapeDtypeStruct((m, n), out_jax_dtype)
     if y_shape[0] % rhs_tiling[0] != 0 or y_shape[1] % rhs_tiling[1] != 0:
       self.skipTest("rhs tiling must divide y_shape")
@@ -2269,7 +2316,9 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
     np.testing.assert_allclose(z, ref, atol=atol, rtol=rtol)
 
   @parameterized.product(
-      in_jax_dtype=(jnp.float16, jnp.bfloat16),  # TODO(apaszke): f32
+      # TODO(apaszke): f32 with N-fastest B (K-fastest f32 is covered by
+      # test_mma_lhs_tmem_tf32).
+      in_jax_dtype=(jnp.float16, jnp.bfloat16),
       out_jax_dtype=(jnp.float16, jnp.float32,),
       m=(128,),  # TODO(apaszke): 64, 192, 256
       n=(64, 160, 128, 256),
@@ -2277,6 +2326,18 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
   def test_mma_lhs_tmem_float(self, m, n, in_jax_dtype, out_jax_dtype):
     self._basic_mma_lhs_tmem_test(
         m, n, in_jax_dtype, out_jax_dtype, tcgen05.LAYOUT, swizzle=128
+    )
+
+  def test_mma_lhs_tmem_tf32(self):
+    # MMA only supports K-fastest f32 operands.
+    self._basic_mma_lhs_tmem_test(
+        m=128,
+        n=128,
+        in_jax_dtype=jnp.float32,
+        out_jax_dtype=jnp.float32,
+        lhs_layout=tcgen05.LAYOUT,
+        swizzle=128,
+        rhs_transpose=True,
     )
 
   @parameterized.product(
@@ -2293,7 +2354,14 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
     )
 
   def _basic_mma_lhs_tmem_test(
-      self, m, n, in_jax_dtype, out_jax_dtype, lhs_layout, swizzle
+      self,
+      m,
+      n,
+      in_jax_dtype,
+      out_jax_dtype,
+      lhs_layout,
+      swizzle,
+      rhs_transpose=False,
   ):
     k_steps = 2  # Reducing to 1 can be helpful while debugging.
     if out_jax_dtype == jnp.float16 and in_jax_dtype != jnp.float16:
@@ -2325,6 +2393,8 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       )
       tcgen05.commit_tmem()
       with mgpu.single_thread():
+        if rhs_transpose:
+          rhs_smem = memref_transpose(rhs_smem, (1, 0, 3, 2))
         tcgen05.mma(
             acc, lhs_tmem, rhs_smem, a_swizzle=swizzle, b_swizzle=swizzle, accumulate=False,
         )
@@ -2334,8 +2404,11 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
 
     x_shape = (m, k)
     x = self.prng.uniform(-1, 1, x_shape).astype(in_jax_dtype)
-    y_shape = (k, n)
+    y_shape = (n, k) if rhs_transpose else (k, n)
     y = self.prng.uniform(-1, 1, y_shape).astype(in_jax_dtype)
+    if in_jax_dtype == jnp.float32:
+      # The MMA computes with TF32, so the inputs are exact in TF32.
+      x, y = (np.asarray(jax.lax.reduce_precision(a, 8, 10)) for a in (x, y))
     out_shape = jax.ShapeDtypeStruct((m, n), out_jax_dtype)
     if y_shape[0] % rhs_tiling[0] != 0 or y_shape[1] % rhs_tiling[1] != 0:
       self.skipTest("rhs tiling must divide y_shape")
@@ -2350,7 +2423,7 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         kernel, (1, 1, 1), (128, 1, 1), (x, y), out_shape, scratch_shape
     )(x, y)
     x32, y32 = x.astype(np.float32), y.astype(np.float32)
-    ref = jnp.matmul(x32, y32, precision="high")
+    ref = jnp.matmul(x32, y32.T if rhs_transpose else y32, precision="high")
     atol = 2e-2 if out_jax_dtype == jnp.float16 else 2e-5
     rtol = 8e-4 if out_jax_dtype == jnp.float16 else 1e-7
     np.testing.assert_allclose(z, ref, atol=atol, rtol=rtol)
@@ -3002,8 +3075,9 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
   def test_mma_block_scaled_collective_fp4_k_steps(
       self, n, scale_jax_dtype, block_size, k_steps
   ):
-    # On sm_103 and sm_107, these MMAs mix K=96 and K=64 instructions, and each
-    # K (256, 512, 768) exercises a different decomposition (see `_do_mma`).
+    # On sm_103, these MMAs mix K=96 and K=64 instructions, and each K (256,
+    # 512, 768) exercises a different decomposition. On sm_107f, they only use
+    # K=128 instructions (see `_do_mma`).
     if scale_jax_dtype == jnp.float8_e4m3fn and block_size != 16:
       self.skip_unless_sm107f()
     self._run_mma_block_scaled_collective(
@@ -3025,8 +3099,8 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       self, scale_jax_dtype, block_size, lhs_in_tmem
   ):
     self.skip_unless_sm107f()  # 128-lane A scales are only supported on sm_107f.
-    # With k_steps=2, K=512, which mixes K=96 and K=64 instructions when A is in
-    # SMEM (see `_do_mma`).
+    # With k_steps=2, K=512, which uses K=128 instructions when A is in SMEM
+    # (see `_do_mma`).
     self._run_mma_block_scaled_collective(
         m=256,
         n=128,
@@ -3892,7 +3966,7 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
   @parameterized.product(
       lhs_transpose=(False, True),
       rhs_transpose=(False, True),
-      in_jax_dtype=(jnp.float16,),
+      in_jax_dtype=(jnp.float16, jnp.float8_e5m2, jnp.float8_e4m3fn),
       out_jax_dtype=(jnp.float32,),
       m=(128, 256),  # TODO(apaszke): 192, 256
       n=(128, 160, 256),

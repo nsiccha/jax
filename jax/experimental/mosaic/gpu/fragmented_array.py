@@ -4625,7 +4625,7 @@ class FragmentedArray:
         )
       if not tiling_rank:
         raise ValueError(
-            "Tiling rank for reference of shape {tiled_shape} must be at least"
+            f"Tiling rank for reference of shape {tiled_shape} must be at least"
             " 1"
         )
     tiling = Tiling((tuple(tiled_shape[-tiling_rank:]),))
@@ -5838,8 +5838,8 @@ def optimization_barrier(*arrays):
               dynamic_position=[],
               static_position=ir.DenseI64ArrayAttr.get([i]),
           )
-          for i in range(num_i32_regs)
           for reg in array.registers.flat
+          for i in range(num_i32_regs)
       ]
       reg_constraint = "r"
     else:

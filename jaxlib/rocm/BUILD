@@ -52,7 +52,6 @@ cc_library(
     features = ["-use_header_modules"],
     deps = [
         ":hip_vendor",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/status",
@@ -537,6 +536,7 @@ cc_library(
         "@xla//xla/ffi:record_ffi",
         "@xla//xla/ffi:type_registry",
         "@xla//xla/ffi/api:c_api",
+        "@xla//xla/ffi/api:kernel_api",
         "@xla//xla/ffi/api:record_api",
         "@xla//xla/service:custom_call_status",
         "@xla//xla/stream_executor:device_description",

@@ -25,6 +25,17 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
   * JAX now requires ml_dtypes version 0.7.0 or newer.
 * Deprecations
 * Changes
+  * {func}`jax.random.gumbel` (and {func}`jax.random.categorical`) with
+    `dtype=float32` and `mode="highest"` now draws two bit streams in a single
+    PRNG pass (`num_streams=2`), changing the exact random values produced for
+    a fixed key under multi-stream PRNGs (the output distribution is
+    unchanged).
+  * A {func}`jax.jit`-decorated function with `compiler_options` can now be
+    called inside another `jit` or transformed with, e.g., {func}`jax.grad` or
+    {func}`jax.linearize`. Under top-level transformations its
+    `compiler_options` still apply; inside another `jit` they are ignored
+    (logged at `WARNING` when `jax_log_compiles` is enabled). Previously this
+    raised a `ValueError`.
 * Bug fixes
   * Fixed {mod}`jax.experimental.checkify` giving wrong gradients for, or
     failing to differentiate, a {func}`jax.custom_vjp` function that is called
