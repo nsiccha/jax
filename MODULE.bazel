@@ -45,6 +45,11 @@ bazel_dep(name = "xla")
 archive_override(
     module_name = "xla",
     integrity = "sha256-7an2Zn9NTGY0cwhGJScbTVnoMhHQKWEWXKYomIP8Jeo=",
+    patch_strip = 1,
+    patches = [
+        # Applies //third_party:stablehlo/zeta_negative_q.patch to StableHLO.
+        "//third_party:xla/stablehlo_zeta_negative_q.patch",
+    ],
     strip_prefix = "xla-b154f08806fae95cdfba6c91c33957ce190d6003",
     urls = ["https://github.com/openxla/xla/archive/b154f08806fae95cdfba6c91c33957ce190d6003.tar.gz"],
 )
