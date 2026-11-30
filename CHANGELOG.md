@@ -16,6 +16,16 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 
 ## Unreleased
 
+* Changes
+  * {func}`jax.scipy.linalg.expm` evaluates matrices of static size up to 4
+    without control flow or LAPACK calls: every Padé approximant is computed and
+    one selected, the solve is an unrolled Gaussian elimination with partial
+    pivoting, and the squarings are selected rather than looped over. A
+    {func}`jax.lax.cond` branch can then be captured on an accelerator when
+    its other operations support capture. The small-matrix path preserves
+    the triangular-solve option and the zero derivative when too many
+    squarings are required.
+
 ## JAX 0.12.0.1 (October 20, 2026)
 
 * Bug fixes

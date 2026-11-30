@@ -1448,6 +1448,14 @@ def expm(A: ArrayLike, *, upper_triangular: bool = False, max_squarings: int = 1
     required squarings is ``max(0, ceil(log2(norm(A))) - c)`` where ``norm(A)`` is the L1
     norm and ``c=2.42`` for float64/complex128, or ``c=1.97`` for float32/complex64.
 
+    For matrices of static size up to 4, the computation contains no control flow
+    and no LAPACK call: every Padé approximant is evaluated and one selected, the
+    linear solve is an unrolled Gaussian elimination with partial pivoting, and each
+    of the ``max_squarings`` squarings is applied or not by selection. The work then
+    does not depend on the values of ``A``, and a caller can place the call in a
+    :func:`jax.lax.cond` branch that an accelerator can capture when the
+    branch's other operations support capture.
+
   See Also:
     :func:`jax.scipy.linalg.expm_frechet`
 
@@ -1487,6 +1495,16 @@ def expm(A: ArrayLike, *, upper_triangular: bool = False, max_squarings: int = 1
       partial(expm, upper_triangular=upper_triangular, max_squarings=max_squarings),
       signature="(n,n)->(n,n)")(A)
 
+  if 0 < A.shape[-1] <= _EXPM_UNROLLED_MAX_SIZE:
+    P, Q, n_squarings = _calc_P_Q(jnp.asarray(A), unrolled=True)
+    R = _solve_unrolled(Q, P, upper_triangular)
+    too_many_squarings = n_squarings > max_squarings
+    # The general path skips squaring rejected inputs. Keep their intermediates
+    # finite here too, so a zero cotangent cannot multiply an overflowed matrix.
+    R = jnp.where(too_many_squarings, jnp.eye(A.shape[-1], dtype=A.dtype), R)
+    R = _squaring_unrolled(R, n_squarings, max_squarings)
+    return jnp.where(too_many_squarings, jnp.full_like(A, np.nan), R)
+
   P, Q, n_squarings = _calc_P_Q(jnp.asarray(A))
 
   def _nan(args):
@@ -1502,10 +1520,16 @@ def expm(A: ArrayLike, *, upper_triangular: bool = False, max_squarings: int = 1
   R = lax.cond(n_squarings > max_squarings, _nan, _compute, (A, P, Q))
   return R
 
-@jit
-def _calc_P_Q(A: Array) -> tuple[Array, Array, Array]:
+# Matrices up to this size take expm's path without control flow.
+_EXPM_UNROLLED_MAX_SIZE = 4
+
+@jit(static_argnames=('unrolled',))
+def _calc_P_Q(A: Array, unrolled: bool = False) -> tuple[Array, Array, Array]:
   if A.ndim != 2 or A.shape[0] != A.shape[1]:
     raise ValueError('expected A to be a square matrix')
+  pade = _pade_select if unrolled else lax.switch
+  # The default search is a loop; comparing with every bound is not.
+  method = 'compare_all' if unrolled else None
   A_L1 = jnp_linalg.norm(A,1)
   n_squarings: Array
   U: Array
@@ -1517,21 +1541,60 @@ def _calc_P_Q(A: Array) -> tuple[Array, Array, Array]:
    conds = jnp.array([1.495585217958292e-002, 2.539398330063230e-001,
                       9.504178996162932e-001, 2.097847961257068e+000],
                       dtype=A_L1.dtype)
-   idx = jnp.digitize(A_L1, conds)
-   U, V = lax.switch(idx, [_pade3, _pade5, _pade7, _pade9, _pade13], A)
+   idx = jnp.digitize(A_L1, conds, method=method)
+   U, V = pade(idx, [_pade3, _pade5, _pade7, _pade9, _pade13], A)
   elif A.dtype == 'float32' or A.dtype == 'complex64':
     maxnorm = 3.925724783138660
     n_squarings = jnp.maximum(0, jnp.floor(jnp.log2(A_L1 / maxnorm)))
     A = A / 2 ** n_squarings.astype(A.dtype)
     conds = jnp.array([4.258730016922831e-001, 1.880152677804762e+000],
                       dtype=A_L1.dtype)
-    idx = jnp.digitize(A_L1, conds)
-    U, V = lax.switch(idx, [_pade3, _pade5, _pade7], A)
+    idx = jnp.digitize(A_L1, conds, method=method)
+    U, V = pade(idx, [_pade3, _pade5, _pade7], A)
   else:
     raise TypeError(f"A.dtype={A.dtype} is not supported.")
   P = U + V  # p_m(A) : numerator
   Q = -U + V # q_m(A) : denominator
   return P, Q, n_squarings
+
+def _pade_select(idx: Array, pades: list, A: Array) -> tuple[Array, Array]:
+  # lax.switch without a branch: every approximant, the one at idx selected.
+  U, V = pades[0](A)
+  for i, pade in enumerate(pades[1:], start=1):
+    Ui, Vi = pade(A)
+    U = jnp.where(idx == i, Ui, U)
+    V = jnp.where(idx == i, Vi, V)
+  return U, V
+
+def _solve_unrolled(a: Array, b: Array, upper_triangular: bool) -> Array:
+  # Solve a x = b by Gaussian elimination with partial pivoting, unrolled over
+  # the static size of a, with the pivot row selected rather than swapped in.
+  n = a.shape[-1]
+  rows = [jnp.concatenate([a[i], b[i]]) for i in range(n)]
+  if not upper_triangular:
+    for k in range(n - 1):
+      pivot_index = jnp.argmax(jnp.abs(jnp.stack([row[k] for row in rows[k:]])))
+      pivot = rows[k]
+      for j in range(1, n - k):
+        pivot = jnp.where(pivot_index == j, rows[k + j], pivot)
+      eliminated = []
+      for j in range(1, n - k):
+        row = jnp.where(pivot_index == j, rows[k], rows[k + j])
+        eliminated.append(row - (row[k] / pivot[k]) * pivot)
+      rows = rows[:k] + [pivot] + eliminated
+  x: list[Any] = [None] * n
+  for i in reversed(range(n)):
+    rhs = rows[i][n:]
+    for j in range(i + 1, n):
+      rhs = rhs - rows[i][j] * x[j]
+    x[i] = rhs / rows[i][i]
+  return jnp.stack(x)
+
+def _squaring_unrolled(R: Array, n_squarings: Array, max_squarings: int) -> Array:
+  # _squaring without a loop: each step applied or not by selection.
+  for i in range(max_squarings):
+    R = jnp.where(i < n_squarings, _precise_dot(R, R), R)
+  return R
 
 def _solve_P_Q(P: ArrayLike, Q: ArrayLike, upper_triangular: bool = False) -> Array:
   if upper_triangular:
