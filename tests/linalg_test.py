@@ -1870,6 +1870,88 @@ class ScipyLinalgTest(jtu.JaxTestCase):
     self._CompileAndCheck(jsp_fun_triu, args_maker_triu)
 
   @jtu.sample_product(
+    n=[1, 2, 3, 4],
+    dtype=float_types + complex_types,
+  )
+  def testExpmSmallMatrixHasNoControlFlow(self, n, dtype):
+    # Up to 4x4, expm and its derivatives lower to straight-line arithmetic:
+    # no loop, branch or LAPACK call whatever the matrix holds.
+    a = jtu.rand_small(self.rng())((n, n), dtype)
+    expm = jsp.linalg.expm
+    lowered = [
+      jit(expm).lower(a),
+      jit(lambda a, t: jvp(expm, (a,), (t,))).lower(a, a),
+      jit(lambda a, ct: jax.vjp(expm, a)[1](ct)).lower(a, a),
+      jit(vmap(expm)).lower(a[None]),
+    ]
+    for module in lowered:
+      text = module.as_text()
+      for op in ["stablehlo.while", "stablehlo.case", "stablehlo.if",
+                 "stablehlo.custom_call"]:
+        self.assertNotIn(op, text)
+    # A larger matrix takes the general path, which has all three.
+    text = jit(expm).lower(np.zeros((5, 5), dtype)).as_text()
+    for op in ["stablehlo.while", "stablehlo.case", "stablehlo.custom_call"]:
+      self.assertIn(op, text)
+
+  @jtu.sample_product(
+    n=[1, 2, 3, 4],
+    dtype=float_types + complex_types,
+  )
+  def testExpmSmallMatrixMatchesGeneralPath(self, n, dtype):
+    # A small matrix embedded in a 5x5 block-diagonal one has the same norm,
+    # so the general path takes it through the same approximant and the same
+    # number of squarings. The norms cover every approximant and 0 to 16
+    # squarings; the matrices are Hermitian negative semidefinite, so their
+    # exponentials stay bounded.
+    m = jtu.rand_default(self.rng())((n, n), dtype)
+    a = -(m @ m.conj().T)
+    a = a / np.linalg.norm(a, 1)
+    tol = 5e-3 if np.finfo(dtype).bits == 32 else 1e-9
+    norms = [0., 1e-2, 0.2, 0.9, 2., 5.] + [6. * 2. ** k for k in range(17)]
+    for norm in norms:
+      small = (norm * a).astype(dtype)
+      embedded = np.zeros((5, 5), dtype)
+      embedded[:n, :n] = small
+      self.assertAllClose(jsp.linalg.expm(small),
+                          jsp.linalg.expm(embedded)[:n, :n], atol=tol, rtol=tol)
+      self.assertAllClose(jsp.linalg.expm(small, max_squarings=20),
+                          jsp.linalg.expm(embedded, max_squarings=20)[:n, :n],
+                          atol=tol, rtol=tol)
+    # More squarings than max_squarings: no value, as on the general path.
+    too_large = (6. * 2. ** 17 * a).astype(dtype)
+    self.assertTrue(np.all(np.isnan(jsp.linalg.expm(too_large))))
+    self.assertTrue(np.all(np.isnan(jsp.linalg.expm(small, max_squarings=3))))
+
+  @jtu.sample_product(upper_triangular=[False, True])
+  def testExpmSmallMatrixDerivativesMatchGeneralPath(self, upper_triangular):
+    dtype = np.float64 if config.enable_x64.value else np.float32
+    a = np.array([[0.1, 0.2], [0., 0.3]], dtype=dtype)
+    tangent = np.ones_like(a)
+    expm = partial(jsp.linalg.expm, upper_triangular=upper_triangular)
+
+    def general(x):
+      return expm(jnp.pad(x, ((0, 3), (0, 3))))[:2, :2]
+
+    # An unrestricted tangent also checks that the triangular solve continues
+    # to ignore the lower triangle of its denominator in differentiation.
+    self.assertAllClose(jvp(expm, (a,), (tangent,)),
+                        jvp(general, (a,), (tangent,)))
+    self.assertAllClose(jax.vjp(expm, a)[1](tangent),
+                        jax.vjp(general, a)[1](tangent))
+
+  def testExpmSmallMatrixRejectedInputGradient(self):
+    dtype = np.float64 if config.enable_x64.value else np.float32
+    a = jnp.array([[1e6]], dtype=dtype)
+    for n in [1, 5]:
+      def f(x):
+        embedded = jnp.pad(x, ((0, n - 1), (0, n - 1)))
+        return jsp.linalg.expm(embedded)[0, 0]
+      value, gradient = jit(jax.value_and_grad(f))(a)
+      self.assertTrue(np.isnan(value))
+      self.assertArraysEqual(gradient, np.zeros_like(a))
+
+  @jtu.sample_product(
     # Skip empty shapes because scipy fails: https://github.com/scipy/scipy/issues/1532
     shape=[(3, 4), (3, 3), (4, 3)],
     dtype=float_types + complex_types,
