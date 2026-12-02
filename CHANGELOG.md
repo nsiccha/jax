@@ -17,6 +17,10 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 ## Unreleased
 
 * Changes
+  * GPU lowering of nested additive and subtractive scatters now keeps a full
+    outer window axis with the existing batch axes when there is one indexed
+    window per batch. This improves memory access in batched row-read gradients
+    without changing their differentiation rules or saved scan residuals.
   * {func}`jax.scipy.linalg.expm` evaluates matrices of static size up to 4
     without control flow or LAPACK calls: every Padé approximant is computed and
     one selected, the solve is an unrolled Gaussian elimination with partial

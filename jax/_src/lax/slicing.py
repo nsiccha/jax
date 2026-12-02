@@ -3453,6 +3453,45 @@ def _scatter_lower(ctx: mlir.LoweringRuleContext, operand, indices, updates, *,
   return [mlir.lower_with_sharding_in_types(ctx, r, aval)
           for r, aval in safe_zip(op.results, ctx.avals_out)]
 
+
+def _scatter_addsub_batch_window_lower_gpu(
+    ctx, operand, indices, updates, *, dimension_numbers, **params):
+  operand_aval, indices_aval, updates_aval = ctx.avals_in
+  dnums = dimension_numbers
+  if (len(indices_aval.shape) == len(dnums.scatter_indices_batching_dims) + 1
+      and dnums.operand_batching_dims and 0 not in dnums.operand_batching_dims
+      and 0 not in dnums.inserted_window_dims
+      and 0 not in dnums.scatter_dims_to_operand_dims
+      and dnums.update_window_dims
+      and operand_aval.sharding.mesh.empty
+      and core.is_constant_shape(operand_aval.shape)
+      and core.definitely_equal(
+          updates_aval.shape[dnums.update_window_dims[0]], operand_aval.shape[0])
+      and not dtypes.issubdtype(operand_aval.dtype, dtypes.extended)):
+    # One update window per inner batch: keep the outer full-window axis with
+    # the existing batch axes so GPU threads visit adjacent update elements.
+    # Apply this after differentiation to preserve the original scan residuals.
+    # Multiple windows and explicitly sharded operands keep the general path.
+    axis = dnums.update_window_dims[0]
+    dnums = dnums._replace(
+        update_window_dims=dnums.update_window_dims[1:],
+        operand_batching_dims=(0,) + dnums.operand_batching_dims,
+        scatter_indices_batching_dims=(0,) + tuple(
+            d + 1 for d in dnums.scatter_indices_batching_dims))
+
+    def scatter_batched(operand, indices, updates):
+      indices = lax.broadcast(indices, (operand.shape[0],))
+      updates = lax.transpose(updates, (axis,) + tuple(
+          d for d in range(updates.ndim) if d != axis))
+      return scatter_p.bind(operand, indices, updates,
+                            dimension_numbers=dnums, **params)
+
+    return mlir.lower_fun(scatter_batched, multiple_results=False)(
+        ctx, operand, indices, updates)
+  return _scatter_lower(ctx, operand, indices, updates,
+                        dimension_numbers=dimension_numbers, **params)
+
+
 mlir.register_lowering(scatter_p, _scatter_lower)
 mlir.register_lowering(scatter_add_p, _scatter_lower)
 mlir.register_lowering(scatter_sub_p, _scatter_lower)
@@ -3470,12 +3509,11 @@ def _scatter_addsub_lower_gpu(
     reduce_op):
   operand_aval_in, _, updates_aval_in = ctx.avals_in
   if operand_aval_in.dtype != np.complex128:
-    return _scatter_lower(ctx, operand, indices, updates,
-                          update_jaxpr=update_jaxpr,
-                          update_consts=update_consts,
-                          dimension_numbers=dimension_numbers,
-                          indices_are_sorted=indices_are_sorted,
-                          unique_indices=unique_indices, mode=mode)
+    return _scatter_addsub_batch_window_lower_gpu(
+        ctx, operand, indices, updates, update_jaxpr=update_jaxpr,
+        update_consts=update_consts, dimension_numbers=dimension_numbers,
+        indices_are_sorted=indices_are_sorted, unique_indices=unique_indices,
+        mode=mode)
 
   if mode == GatherScatterMode.CLIP:
     clip_fn = mlir.lower_fun(_clamp_scatter_indices, multiple_results=False)
