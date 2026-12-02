@@ -16,6 +16,20 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 
 ## Unreleased
 
+* Changes
+  * GPU lowering of nested additive and subtractive scatters now keeps a full
+    outer window axis with the existing batch axes when there is one indexed
+    window per batch. This improves memory access in batched row-read gradients
+    without changing their differentiation rules or saved scan residuals.
+  * {func}`jax.scipy.linalg.expm` evaluates matrices of static size up to 4
+    without control flow or LAPACK calls: every Padé approximant is computed and
+    one selected, the solve is an unrolled Gaussian elimination with partial
+    pivoting, and the squarings are selected rather than looped over. A
+    {func}`jax.lax.cond` branch can then be captured on an accelerator when
+    its other operations support capture. The small-matrix path preserves
+    the triangular-solve option and the zero derivative when too many
+    squarings are required.
+
 * New features
   * Pallas APIs are now available under `jax.pallas` (`jax.pallas`,
     `jax.pallas.tpu`, `jax.pallas.tpu_sc`, `jax.pallas.mosaic_gpu`, and

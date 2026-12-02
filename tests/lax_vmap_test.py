@@ -21,6 +21,7 @@ from typing import cast
 import unittest
 
 from absl.testing import absltest
+from absl.testing import parameterized
 
 import numpy as np
 
@@ -629,6 +630,80 @@ class LaxVmapTest(jtu.JaxTestCase):
                         jtu.rand_default(self.rng()))
     self._CheckBatching(fun, 5, bdims, [shape, idxs.shape], [dtype, idxs.dtype],
                         jtu.rand_default(self.rng()))
+
+  @parameterized.product(batch_size=[0, 1, 3], subjects=[0, 2], axis=[0, 1, 3])
+  def testNestedGatherScanGrad(self, batch_size, subjects, axis):
+    tables = jnp.asarray(self.rng().normal(size=(batch_size, subjects, 5, 3)))
+    indices = jnp.array([[0, 2, 2, -1, 8], [4, -7, 1, 1, 0]])[:subjects]
+
+    def loss(table, indices):
+      def subject(table, indices):
+        @jax.checkpoint
+        def step(carry, index):
+          return jnp.sin(carry) + jnp.sum(table[index]), None
+        return lax.scan(step, jnp.array(0., dtype=table.dtype), indices)[0]
+      return jax.vmap(subject)(table, indices).sum()
+
+    if batch_size:
+      expected_values, expected_grads = map(
+          jnp.stack, zip(*(jax.value_and_grad(loss)(t, indices) for t in tables)))
+    else:
+      expected_values = jnp.empty((0,), dtype=tables.dtype)
+      expected_grads = jnp.empty_like(tables)
+    tables = jnp.moveaxis(tables, 0, axis)
+    expected_grads = jnp.moveaxis(expected_grads, 0, axis)
+    values, grads = jax.jit(jax.vmap(
+        jax.value_and_grad(loss), in_axes=(axis, None), out_axes=(0, axis)))(
+            tables, indices)
+    self.assertAllClose(values, expected_values)
+    self.assertAllClose(grads, expected_grads)
+    # Both transformation orders must retain ordinary reverse-mode semantics.
+    grad_of_vmap = jax.jit(jax.grad(lambda t: jax.vmap(
+        loss, in_axes=(axis, None))(t, indices).sum()))(tables)
+    self.assertAllClose(grad_of_vmap, expected_grads)
+
+  @parameterized.product(op=['set', 'add', 'subtract', 'multiply', 'min', 'max'],
+                      mode=['clip', 'drop'], axis=[0, 2])
+  def testNestedScatterSharedIndices(self, op, mode, axis):
+    operands = jnp.asarray(self.rng().normal(size=(3, 2, 5, 3)))
+    indices = jnp.array([[0, 2, 2, -1, 8], [4, -7, 1, 1, 0]])
+    # Equal updates at repeated indices make even scatter-set deterministic.
+    updates = jnp.broadcast_to(jnp.arange(1., 4.), (3, 2, 5, 3))
+
+    def scatter(operand, indices, updates):
+      return getattr(operand.at[indices], op)(updates, mode=mode)
+
+    inner = jax.vmap(scatter)
+    expected = jnp.stack([inner(a, indices, u)
+                          for a, u in zip(operands, updates)])
+    actual = jax.jit(jax.vmap(inner, in_axes=(axis, None, axis)))(
+        jnp.moveaxis(operands, 0, axis), indices,
+        jnp.moveaxis(updates, 0, axis))
+    self.assertAllClose(actual, expected)
+
+  @parameterized.product(op=['add', 'subtract'], mode=['clip', 'drop'],
+                         batch_size=[0, 3], axis=[0, 3],
+                         dtype=[np.float32, np.complex64])
+  def testNestedScatterSingleWindow(self, op, mode, batch_size, axis, dtype):
+    operands = jnp.asarray(self.rng().normal(size=(batch_size, 2, 5, 3)), dtype)
+    updates = jnp.asarray(self.rng().normal(size=(batch_size, 2, 3)), dtype)
+    if np.issubdtype(dtype, np.complexfloating):
+      updates = updates * (1 + 2j)
+    indices = jnp.array([-7, 8])
+
+    def scatter(operand, index, update):
+      return getattr(operand.at[index], op)(update, mode=mode)
+
+    inner = jax.vmap(scatter)
+    expected = (jnp.stack([inner(a, indices, u)
+                           for a, u in zip(operands, updates)])
+                if batch_size else operands)
+    # The update has one fewer dimension than the operand.
+    update_axis = min(axis, updates.ndim - 1)
+    actual = jax.jit(jax.vmap(inner, in_axes=(axis, None, update_axis)))(
+        jnp.moveaxis(operands, 0, axis), indices,
+        jnp.moveaxis(updates, 0, update_axis))
+    self.assertAllClose(actual, expected)
 
   @jtu.sample_product(
     [dict(arg_shape=arg_shape, idxs=idxs, update_shape=update_shape,
