@@ -2778,6 +2778,67 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     x = jax.random.normal(jax.random.key(10), shape).astype(dtype)
     np.testing.assert_array_equal(kernel(x), x)
 
+  @parameterized.product(
+      op_name=["add", "radd", "sub", "rsub", "mul", "rmul"],
+      dtype=[jnp.float8_e4m3fn, jnp.float8_e5m2],
+      vec_size=[2, 4, 8],
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_low_precision_alu_fp8(self, op_name, dtype, vec_size):
+    op = {
+        "add": operator.add,
+        "radd": lambda x, y: jnp.asarray(2.0, dtype=x.dtype) + x,
+        "sub": operator.sub,
+        "rsub": lambda x, y: jnp.asarray(2.0, dtype=x.dtype) - x,
+        "mul": operator.mul,
+        "rmul": lambda x, y: jnp.asarray(2.0, dtype=x.dtype) * x,
+    }[op_name]
+    shape = (128 * vec_size,)
+    ty = jax.ShapeDtypeStruct(shape, dtype)
+
+    @self.kernel(out_type=ty)
+    def kernel(x_ref, y_ref, o_ref):
+      o_ref[...] = op(x_ref[...], y_ref[...])
+
+    if not any(map(jtu.is_cuda_compute_capability_equal, ("10.0", "10.3"))):
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          "Packed FP8 ALU instructions are only supported on sm_100a and"
+          " sm_103a",
+      ):
+        jax.jit(kernel).lower(ty, ty)
+      return
+    if vec_size < 4:
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          f"Instruction .* is not supported for vector<{vec_size}x",
+      ):
+        jax.jit(kernel).lower(ty, ty)
+      return
+    assert mosaic_gpu_lib is not None
+    if mosaic_gpu_lib._mosaic_gpu_ext._get_ptxas_isa_version() < 94:
+      self.skipTest("Packed low-precision ALU instructions require PTX ISA 9.4+")
+
+    k0, k1 = jax.random.split(jax.random.key(0))
+    x = jax.lax.bitcast_convert_type(
+        jax.random.randint(k0, shape, 0, 256, dtype=jnp.uint8), dtype
+    )
+    y = jax.lax.bitcast_convert_type(
+        jax.random.randint(k1, shape, 0, 256, dtype=jnp.uint8), dtype
+    )
+
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      out = jax.block_until_ready(kernel(x, y))
+    ptx_op = op_name.removeprefix("r")
+    ptx_ty = "e4m3x4" if dtype == jnp.float8_e4m3fn else "e5m2x4"
+    expected_instr = f"{ptx_op}.{ptx_ty}.{ptx_ty}" + (
+        f".{ptx_ty}" if ptx_op == "mul" else ""
+    )
+    self.assertEqual(ptx().count(expected_instr), vec_size // 4)
+    np.testing.assert_array_equal(
+        out.astype(jnp.float32), op(x, y).astype(jnp.float32)
+    )
+
   @parameterized.parameters(
           (plgpu.TilingTransform((1, 32)), plgpu.SwizzleTransform(128)),
           (plgpu.TilingTransform((8, 32)), plgpu.SwizzleTransform(128)),
@@ -3195,19 +3256,89 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     x = jnp.arange(256, dtype=jnp.int32)
     np.testing.assert_array_equal(kernel(x), x + 2 + 3)
 
-  @parameterized.product(unroll=[1, 2, 4])
-  def test_fori_loop_array_unrolled(self, unroll):
+  @parameterized.parameters(
+      (0, 1),
+      (0, 0),
+      (1, 1),
+      (4, 1),
+      (4, 2),
+      (4, 4),
+      (5, 2),
+      (5, 3),
+      (5, 8),
+      (5, 0),
+      (8, 3),
+      (7, True),
+      (7, False),
+  )
+  def test_fori_loop_array_unrolled(self, length, unroll):
+    lower = 2
+
     @functools.partial(
         self.pallas_call, out_shape=jax.ShapeDtypeStruct([256], jnp.int32)
     )
     def kernel(x_ref, o_ref):
-      # Equivalent to x_ref[...] + 2 + 3 + 4 + 5.
       o_ref[...] = lax.fori_loop(
-          2, 6, lambda i, x: x + i, x_ref[...], unroll=unroll
+          lower,
+          lower + length,
+          lambda i, x: x * 2 + i,
+          x_ref[...],
+          unroll=unroll,
       )
 
     x = jnp.arange(256, dtype=jnp.int32)
-    np.testing.assert_array_equal(kernel(x), x + 2 + 3 + 4 + 5)
+    expected = x
+    for i in range(lower, lower + length):
+      expected = expected * 2 + i
+    np.testing.assert_array_equal(kernel(x), expected)
+
+  @parameterized.parameters(
+      (0, 2),
+      (1, 1),
+      (3, 5),
+      (8, 3),
+      (5, 0),
+      (5, True),
+      (5, False),
+  )
+  def test_scan_unrolled(self, length, unroll):
+    @functools.partial(
+        self.pallas_call, out_shape=jax.ShapeDtypeStruct([256], jnp.int32)
+    )
+    def kernel(x_ref, o_ref):
+      o_ref[...], _ = lax.scan(
+          lambda x, _: (x * 2 + 1, None),
+          x_ref[...],
+          length=length,
+          unroll=unroll,
+      )
+
+    x = jnp.arange(256, dtype=jnp.int32)
+    expected = x
+    for _ in range(length):
+      expected = expected * 2 + 1
+    np.testing.assert_array_equal(kernel(x), expected)
+
+  @parameterized.parameters(2, 3, 8)
+  def test_fori_loop_indexed_store_unrolled(self, unroll):
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct([8, 128], jnp.int32),
+    )
+    def kernel(x_ref, o_ref):
+      o_ref[...] = jnp.zeros(o_ref.shape, dtype=jnp.int32)
+
+      def body(idx, _):
+        o_ref[idx] = x_ref[idx] + idx
+        return ()
+
+      lax.fori_loop(2, 7, body, (), unroll=unroll)
+
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128)
+    expected = jnp.zeros_like(x)
+    for idx in range(2, 7):
+      expected = expected.at[idx].set(x[idx] + idx)
+    np.testing.assert_array_equal(kernel(x), expected)
 
   @parameterized.product(force_while=[False, True])
   def test_fori_loop_scalar(self, force_while):
@@ -11165,6 +11296,55 @@ class SemaphoreTest(PallasTest):
 
     np.testing.assert_array_equal(run(), jnp.array([3, 7], jnp.int32))
 
+  def test_persistent_semaphore_across_kernels(self):
+    @self.kernel()
+    def signal_kernel(sem_ref):
+      pl.semaphore_signal(sem_ref, inc=3)
+
+    @self.kernel()
+    def wait_kernel(sem_ref):
+      pl.semaphore_wait(sem_ref, value=2)
+
+    @self.kernel(out_type=jax.ShapeDtypeStruct((), jnp.int32))
+    def read_kernel(sem_ref, out_ref):
+      out_ref[...] = pl.semaphore_read(sem_ref)
+
+    @jax.jit
+    def run():
+      sem = plgpu.alloc_semaphore(())
+      signal_kernel(sem)
+      wait_kernel(sem)
+      return read_kernel(sem)
+
+    np.testing.assert_array_equal(run(), jnp.int32(1))
+
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_semaphore_signal_parallel_fence_ordering(self):
+    @self.kernel(out_type=jax.ShapeDtypeStruct((2,), jnp.int32))
+    def kernel(sem_ref, out_ref):
+      plgpu.semaphore_signal_parallel(
+          plgpu.SemaphoreSignal(sem_ref.at[0], device_id=None),
+          plgpu.SemaphoreSignal(sem_ref.at[1], device_id=None),
+      )
+      out_ref[0] = pl.semaphore_read(sem_ref.at[0])
+      out_ref[1] = pl.semaphore_read(sem_ref.at[1])
+
+    @jax.jit
+    def run():
+      return kernel(plgpu.alloc_semaphore((2,)))
+
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      jax.block_until_ready(run())
+
+    ptx_str = ptx()
+    self.assertEqual(ptx_str.count("fence.release.sys;"), 1)
+    self.assertRegex(ptx_str, r"@%p\d+\s+fence\.release\.sys;")
+    self.assertEqual(ptx_str.count("red.relaxed.sys.global.add.u32"), 2)
+    self.assertLess(
+        ptx_str.index("fence.release.sys;"),
+        ptx_str.index("red.relaxed.sys.global.add.u32"),
+    )
+
   def test_kernel_rejects_semaphore_array_operand(self):
     @self.kernel(
         out_type=jax.ShapeDtypeStruct((2,), jnp.int32),
@@ -11556,6 +11736,37 @@ class DistributedTest(PallasTest):
           return shmap(x)
       result = sharded_relu(x)
     np.testing.assert_array_equal(result, jnp.maximum(x, 0))
+
+  def test_reshard_scalar_literal(self):
+    mesh = jax.make_mesh(
+        (1, 1),
+        ("x", "y"),
+        axis_types=(sharding.AxisType.Explicit, sharding.AxisType.Explicit),
+    )
+
+    with jax.set_mesh(mesh):
+      s = jax.device_put(np.float32(0), sharding.PartitionSpec())
+
+      @jax.jit
+      @jax.shard_map(
+          in_specs=sharding.PartitionSpec(),
+          out_specs=sharding.PartitionSpec("x", "y"),
+      )
+      def f(s_shard):
+        def kernel(o_ref, o_smem):
+          o_smem[...] = jnp.broadcast_to(lax.full_like(s_shard, 1.0), (64, 64))
+          plgpu.commit_smem()
+          plgpu.copy_smem_to_gmem(o_smem, o_ref)
+          plgpu.wait_smem_to_gmem(0)
+
+        return self.kernel(
+            kernel,
+            out_type=jax.ShapeDtypeStruct((64, 64), jnp.float32),
+            scratch_types=dict(o_smem=plgpu.SMEM((64, 64), jnp.float32)),
+        )()
+
+      result = f(s)
+    np.testing.assert_array_equal(result, np.ones((64, 64), dtype=np.float32))
 
 
 class DistributedWGTest(

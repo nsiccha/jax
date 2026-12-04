@@ -243,6 +243,7 @@ def polyfit(x: ArrayLike, y: ArrayLike, deg: int, rcond: float | None = None,
   if x_arr.shape[0] != y_arr.shape[0]:
     raise TypeError("expected x and y to have same length")
 
+  x_arr, y_arr = promote_dtypes_inexact(x_arr, y_arr, allow_mixed_real_complex=True)
   if rcond is None:
     rcond = len(x_arr) * float(finfo(x_arr.dtype).eps)
   rcond = core.concrete_or_error(float, rcond, "rcond must be float")
@@ -510,9 +511,9 @@ def polyadd(a1: ArrayLike, a2: ArrayLike) -> Array:
   a1_arr, a2_arr = promote_dtypes(a1, a2)
   del a1, a2
   if a2_arr.shape[0] <= a1_arr.shape[0]:
-    return a1_arr.at[-a2_arr.shape[0]:].add(a2_arr)
+    return a1_arr.at[a1_arr.shape[0] - a2_arr.shape[0]:].add(a2_arr)
   else:
-    return a2_arr.at[-a1_arr.shape[0]:].add(a1_arr)
+    return a2_arr.at[a2_arr.shape[0] - a1_arr.shape[0]:].add(a1_arr)
 
 
 @export

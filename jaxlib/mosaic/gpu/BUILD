@@ -280,6 +280,8 @@ cc_library(
 cc_test(
     name = "runtime_test",
     srcs = ["runtime_test.cc"],
+    # TODO(b/592730475): Re-enable MSan once the bug is fixed.
+    tags = ["nomsan"],
     deps = [
         ":launch_config",
         ":runtime",  # buildcleaner: keep
@@ -328,7 +330,6 @@ cc_library(
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",

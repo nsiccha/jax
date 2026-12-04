@@ -509,6 +509,7 @@ py_library_providing_imports_info(
         ":typing",
         ":util",
         ":xla_bridge",
+        ":xla_metadata",
         "//jax/_src/lib",
     ] + py_deps("numpy"),
 )
@@ -530,6 +531,12 @@ pytype_strict_library(
         ":logging_config",
         "//jax/_src/lib",
     ],
+)
+
+pytype_strict_library(
+    name = "execution_options",
+    srcs = ["execution_options.py"],
+    deps = ["//jax/_src/lib"],
 )
 
 pytype_strict_library(

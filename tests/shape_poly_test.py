@@ -1460,6 +1460,17 @@ class ShapePolyTest(jtu.JaxTestCase):
                          arg_descriptors=[RandArg((3, 3), _f32)],
                          polymorphic_shapes=polymorphic_shapes)
 
+  @jtu.sample_product(axis=[None, -1], bitorder=["big", "little"])
+  def test_packbits_symbolic_length(self, axis, bitorder):
+    pack = jax.jit(partial(jnp.packbits, axis=axis, bitorder=bitorder))
+    exported = export.export(pack)(
+        jax.ShapeDtypeStruct(export.symbolic_shape("3, b"), np.int32))
+    for width in (7, 8, 9, 16):
+      with self.subTest(width=width):
+        x = np.arange(3 * width, dtype=np.int32).reshape(3, width) % 3
+        self.assertArraysEqual(
+            exported.call(x), np.packbits(x, axis=axis, bitorder=bitorder))
+
   @jtu.parameterized_filterable(
     kwargs=[
       dict(testcase_name=f"expr={name}", expr=expr)
@@ -2914,6 +2925,19 @@ _POLY_SHAPE_TEST_HARNESSES = [
                 override_jax_config_flags={"jax_export_ignore_forward_compatibility": True}),
     [
       PolyHarness(
+          "matrix_rank", f"shape={jtu.format_shape_dtype_string(shape, _f32)}_poly={poly}",
+          jnp.linalg.matrix_rank,
+          arg_descriptors=[RandArg(shape, _f32)],
+          polymorphic_shapes=[poly],
+          symbolic_constraints=constraints)
+      for shape, poly, constraints in [
+          ((4, 4), "b, b", ()),
+          ((4, 5), "a, b", ["a <= 32", "b <= 32"]),
+          ((3, 4, 5), "n, a, b", ["a <= 32", "b <= 32"]),
+      ]
+    ],
+    [
+      PolyHarness(
           "qr", f"shape={jtu.format_shape_dtype_string(shape, dtype)}_poly={poly}_{full_matrices=}",
           lambda x, full_matrices: lax.linalg.qr(x, full_matrices=full_matrices),
           arg_descriptors=[RandArg(shape, dtype), StaticArg(full_matrices)],
@@ -3849,7 +3873,7 @@ class ShapePolyHarnessesTest(jtu.JaxTestCase):
     if harness.group_name == "eig" and not jtu.test_device_matches(["cpu"]):
       raise unittest.SkipTest("JAX implements eig only on CPU.")
 
-    if (harness.group_name in ("eigh", "svd") and
+    if (harness.group_name in ("eigh", "svd", "matrix_rank") and
         not harness.polymorphic_shapes[0].endswith("...") and
         jtu.test_device_matches(["tpu"])):
       raise unittest.SkipTest(
