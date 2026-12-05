@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/jax",
     "ref": "dogfood",
-    "sha": "286ebcbd85df7c35fc2696f336ec41dafca0de15"
+    "sha": "68a642f18ebda1c8808eb18dcb3a751d87aae37e"
   },
   "upstream": {
     "repo": "jax-ml/jax",
     "ref": "main",
-    "sha": "a67ef065722a6cfc15b09cf857492c46ebaa85fc"
+    "sha": "eca068db4db3f731e81d7fe2c4b800c050333a67"
   },
-  "prepared_at": "2026-11-28T00:52:42+00:00",
+  "prepared_at": "2026-12-05T05:34:33+00:00",
   "problems": [
     {
       "id": "custom-vjp-input-residual",
@@ -136,6 +136,22 @@
           ],
           "result": "passed",
           "detail": "The same 7 cases passed at 286ebcbd85df7c35fc2696f336ec41dafca0de15. The complete checkify suite passed all 143 cases. The standalone example produced -0.9899925."
+        },
+        {
+          "base": "eca068db4db3f731e81d7fe2c4b800c050333a67",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "7 of 7 regression cases failed on upstream eca068db4db3f731e81d7fe2c4b800c050333a67 with jaxlib 0.12.1 on CPU. The standalone example produced 1.0."
+        },
+        {
+          "base": "eca068db4db3f731e81d7fe2c4b800c050333a67",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 7 cases passed at 68a642f18ebda1c8808eb18dcb3a751d87aae37e. The complete checkify suite passed all 143 cases. The standalone example produced -0.9899925."
         }
       ],
       "draft": {
@@ -243,6 +259,22 @@
           ],
           "result": "passed",
           "detail": "The same 1 case passed at 286ebcbd85df7c35fc2696f336ec41dafca0de15. The complete checkify suite passed all 143 cases. The standalone example produced -inf."
+        },
+        {
+          "base": "eca068db4db3f731e81d7fe2c4b800c050333a67",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "1 of 1 regression case failed on upstream eca068db4db3f731e81d7fe2c4b800c050333a67 with jaxlib 0.12.1 on CPU. The standalone example produced AttributeError: 'Error' object has no attribute 'has_error'."
+        },
+        {
+          "base": "eca068db4db3f731e81d7fe2c4b800c050333a67",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 1 case passed at 68a642f18ebda1c8808eb18dcb3a751d87aae37e. The complete checkify suite passed all 143 cases. The standalone example produced -inf."
         }
       ],
       "draft": {
@@ -355,6 +387,22 @@
           ],
           "result": "passed",
           "detail": "The same 1 case passed at 286ebcbd85df7c35fc2696f336ec41dafca0de15. The complete checkify suite passed all 143 cases. The standalone example produced too large (`check` failed)."
+        },
+        {
+          "base": "eca068db4db3f731e81d7fe2c4b800c050333a67",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "1 of 1 regression case failed on upstream eca068db4db3f731e81d7fe2c4b800c050333a67 with jaxlib 0.12.1 on CPU. The standalone example produced None."
+        },
+        {
+          "base": "eca068db4db3f731e81d7fe2c4b800c050333a67",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 1 case passed at 68a642f18ebda1c8808eb18dcb3a751d87aae37e. The complete checkify suite passed all 143 cases. The standalone example produced too large (`check` failed)."
         }
       ],
       "draft": {
@@ -472,6 +520,22 @@
           ],
           "result": "passed",
           "detail": "The same 2 cases passed at 286ebcbd85df7c35fc2696f336ec41dafca0de15. The complete checkify suite passed all 143 cases. The standalone example produced -0.9899925."
+        },
+        {
+          "base": "eca068db4db3f731e81d7fe2c4b800c050333a67",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "2 of 2 regression cases failed on upstream eca068db4db3f731e81d7fe2c4b800c050333a67 with jaxlib 0.12.1 on CPU. The standalone example produced ValueError: foreach() argument 2 is shorter than argument 1."
+        },
+        {
+          "base": "eca068db4db3f731e81d7fe2c4b800c050333a67",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 2 cases passed at 68a642f18ebda1c8808eb18dcb3a751d87aae37e. The complete checkify suite passed all 143 cases. The standalone example produced -0.9899925."
         }
       ],
       "draft": {
@@ -479,6 +543,82 @@
         "prepared_at": "2026-11-28T00:52:00+00:00",
         "body": "## Reproducer\n\nOn JAX main at `a67ef065722a` with jaxlib 0.12.1 on CPU, run\n\n```python\nimport jax\nimport jax.numpy as jnp\nfrom jax.experimental import checkify\n\nf = jax.custom_jvp(jnp.sin)\nf.defjvp(lambda p, t: (jnp.sin(p[0]), jnp.cos(p[0]) * t[0]))\nchecked = jax.jit(checkify.checkify(f, errors=checkify.float_checks))\nprint(jax.grad(lambda x: checked(x)[1])(3.))\n```\n\n## Observed\n\nThe staged equation expects the error effects produced by sin. Its derivative forwards fewer leaves and raises ValueError while matching outputs.\n\n## Expected\n\nThe gradient should be cos(3), and a check raised before a custom call should still reach its caller.\n\n## Proposed fix\n\nPad the forwarded error with placeholders for any new output effects from the staged primal. Consume the matching number of error cotangents in the VJP."
       }
+    },
+    {
+      "id": "chlo-zeta-negative-q",
+      "role": "fix",
+      "title": "polygamma, zeta and the gradient of digamma are wrong below about -8",
+      "summary": "StableHLO's decomposition of chlo.zeta adds ten terms and then applies the Euler-Maclaurin tail at q + 10, which is accurate only for q > 0. chlo.polygamma(n, x) for n >= 1 lowers to zeta(n + 1, x), so jax.scipy.special.polygamma, zeta and jax.grad(digamma) are wrong for arguments below about -8: polygamma(1, -10.16) gave 6.8e24 instead of 42.43. openxla/stablehlo#3051 (open) evaluates zeta at three positive arguments for q < 0 and integer s. This line carries its C++ hunk unmodified as third_party/stablehlo/zeta_negative_q.patch and applies it to XLA's StableHLO through third_party/xla/stablehlo_zeta_negative_q.patch, so it takes effect only in a jaxlib built from this line. Positive arguments give bit-identical results. Drop both patches once XLA pins a StableHLO that contains the fix.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "relation": "reports",
+          "url": "https://github.com/jax-ml/jax/issues/11481"
+        },
+        {
+          "relation": "reports",
+          "url": "https://github.com/jax-ml/jax/issues/37635"
+        },
+        {
+          "relation": "reports",
+          "url": "https://github.com/jax-ml/jax/issues/38199"
+        },
+        {
+          "relation": "related",
+          "url": "https://github.com/openxla/stablehlo/pull/3051"
+        }
+      ],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "92e204c891ce5721763e8436b70433884e5ee548",
+            "title": "[build] carry openxla/stablehlo#3051 (chlo.zeta for negative q) in jaxlib's StableHLO",
+            "original": [
+              "92e204c891ce5721763e8436b70433884e5ee548"
+            ]
+          }
+        ],
+        "why_together": "One commit adds the StableHLO hunk and the XLA patch that applies it, and lists the latter in XLA's archive_override in MODULE.bazel."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "jaxlib built from this line",
+          "build": "jaxlib 0.12.1+nsiccha.zeta1",
+          "why": "The fix is in jaxlib's native StableHLO; a stock jaxlib keeps the wrong values."
+        }
+      ],
+      "draft": null,
+      "validation": [
+        {
+          "native_build": "jaxlib 0.12.0.1+nsiccha.zeta1 CPU (CPython 3.14, from f2530184)",
+          "tests": [
+            "tests/lax_scipy_special_functions_test.py",
+            "polygamma n=1..4, zeta s=2..5 and grad(digamma) at 400 negative points against SciPy"
+          ],
+          "result": "passed",
+          "detail": "602 of 602 special-function tests passed with the patched jaxlib (and with PyPI's). On 400 points in [-1000, -0.25] per function the worst relative error against SciPy was 9.0e-16 for polygamma(1, x) and grad(digamma), and at most 4.2e-10 (one point, n = 4); PyPI's jaxlib 0.12.0.1 was off by more than 1e-10 at 236 to 262 points per function, with worst errors of 9.7e23 to 7.7e26.",
+          "evidence": "https://github.com/nsiccha/jax/releases/tag/jaxlib-v0.12.0.1-nsiccha.zeta1"
+        },
+        {
+          "native_build": "jaxlib 0.12.1+nsiccha.zeta1 (CPython 3.14), CPU and RTX 5060 Ti",
+          "tests": [
+            "54 referenced zeta and polygamma values and first gradients, negative and positive arguments"
+          ],
+          "result": "passed",
+          "detail": "All 54 matched on CPU and on the GPU; trigamma at -10.16 is 42.43178402136168, where stock jaxlib 0.12.1 returned about 6.8e24.",
+          "evidence": "https://github.com/nsiccha/jax/releases/tag/jaxlib-v0.12.1-nsiccha.zeta1"
+        },
+        {
+          "base": "eca068db4db3f731e81d7fe2c4b800c050333a67",
+          "result": "not-run",
+          "tests": [
+            "tests/lax_scipy_special_functions_test.py"
+          ],
+          "detail": "Not built this week: the fix is in jaxlib's native StableHLO, and this sweep tests the merged Python sources with the stock jaxlib 0.12.1. At 68a642f18ebd the patch still applies: XLA's pinned StableHLO has no fix, and openxla/stablehlo#3051 is open."
+        }
+      ]
     }
   ]
 }
