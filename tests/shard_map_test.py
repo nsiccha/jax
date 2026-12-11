@@ -4004,7 +4004,7 @@ class ShardMapTest(jtu.JaxTestCase):
     @partial(jax.remat, policy=lambda *_, **__: True)
     @shard_map(mesh=mesh, in_specs=(P('j'), P('i')), out_specs=P('i', 'j'))
     def f(x, y):
-      return jnp.dot(x, y)
+      return jnp.tensordot(x, y, axes=(-1, -2))
     jax.grad(lambda x, y: f(x, y).sum())(*args)
 
   def test_vmap_grad_shmap_spmd_axis_name_residuals(self):
@@ -6911,6 +6911,87 @@ class ShardMapTest(jtu.JaxTestCase):
     with self.assertRaisesRegex(ValueError, 'out_specs for token'):
       bad_out.lower()
 
+  @parameterized.named_parameters(
+      ('auto', AxisType.Auto),
+      ('explicit', AxisType.Explicit),
+  )
+  def test_shard_map_reuse_across_meshes_and_empty_context(self, axis_type):
+    @jax.shard_map(in_specs=P('x'), out_specs=P('x'))
+    def scale(x):
+      return x * 2.0
+
+    m1 = jtu.create_mesh((2,), ('x',), axis_types=(axis_type,))
+    m2 = jtu.create_mesh((4,), ('x',), axis_types=(axis_type,))
+    x1 = jax.device_put(jnp.arange(8.0), NamedSharding(m1, P('x')))
+    x2 = jax.device_put(jnp.arange(8.0), NamedSharding(m2, P('x')))
+
+    with jax.set_mesh(m1):
+      out1 = scale(x1)
+      self.assertAllClose(out1, jnp.arange(8.0) * 2.0)
+      self.assertEqual(out1.sharding, NamedSharding(m1, P('x')))
+    with jax.set_mesh(m2):
+      out2 = scale(x2)
+      self.assertAllClose(out2, jnp.arange(8.0) * 2.0)
+      self.assertEqual(out2.sharding, NamedSharding(m2, P('x')))
+    with self.assertRaisesRegex(ValueError, 'context mesh cannot be empty'):
+      scale(x1)
+
+  def test_smap_reuse_across_meshes(self):
+    @jax.smap(in_axes=0, out_axes=0, axis_name='x')
+    def scale(x):
+      return x * 2.0
+
+    m1 = jtu.create_mesh((2,), ('x',))
+    m2 = jtu.create_mesh((4,), ('x',))
+    with jax.set_mesh(m1):
+      x1 = jax.device_put(jnp.arange(8.0), P('x'))
+      out1 = scale(x1)
+      self.assertAllClose(out1, jnp.arange(8.0) * 2.0)
+      self.assertEqual(out1.sharding, NamedSharding(m1, P('x')))
+    with jax.set_mesh(m2):
+      x2 = jax.device_put(jnp.arange(8.0), P('x'))
+      out2 = scale(x2)
+      self.assertAllClose(out2, jnp.arange(8.0) * 2.0)
+      self.assertEqual(out2.sharding, NamedSharding(m2, P('x')))
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_shard_map_nested_and_top_level_reuse(self, mesh):
+    @jax.shard_map(in_specs=P('y'), out_specs=P('y'))
+    def inner(x):
+      return x + 1.0
+
+    @jax.shard_map(in_specs=P('y'), out_specs=P('y'))
+    def inner_vmap(x):
+      return x + 1.0
+
+    x_2d = jax.device_put(jnp.ones((4, 4)), NamedSharding(mesh, P('x', 'y')))
+    x_1d = jax.device_put(jnp.ones((4,)), NamedSharding(mesh, P('y')))
+
+    out_nested = jax.shard_map(
+        lambda a: inner(a[0])[None],
+        in_specs=P('x', None),
+        out_specs=P('x', None),
+        axis_names={'x'},
+    )(x_2d)
+    self.assertAllClose(out_nested, jnp.full((2, 4), 2.0))
+    self.assertAllClose(inner(x_1d), jnp.full((4,), 2.0))
+
+    self.assertAllClose(jax.vmap(inner_vmap)(x_2d), jnp.full((4, 4), 2.0))
+    jaxpr = jax.make_jaxpr(inner_vmap)(x_1d)
+    self.assertEqual(
+        jaxpr.eqns[0].params['newly_manual_axes'], frozenset({'x', 'y'})
+    )
+
+    # Reverse order: top-level call followed by vmap over an explicit axis.
+    @jax.shard_map(in_specs=P('y'), out_specs=P('y'))
+    def inner_top_then_vmap(x):
+      return x + 1.0
+
+    self.assertAllClose(inner_top_then_vmap(x_1d), jnp.full((4,), 2.0))
+    self.assertAllClose(
+        jax.vmap(inner_top_then_vmap)(x_2d), jnp.full((4, 4), 2.0)
+    )
+
 
 class FunSpec(NamedTuple):
   name: str
@@ -6927,6 +7008,7 @@ fun_specs = [
     FunSpec(
         'dot', 2, jnp.dot, lambda r1, r2: r1 & r2,
         lambda x1, x2: (x1.shape and x2.shape and
+                        not (x1.ndim >= 2 and x2.ndim > 2) and
                         x1.shape[-1] == x2.shape[-2 if x2.ndim > 1 else 0]),
              ),
     FunSpec(
@@ -6934,6 +7016,7 @@ fun_specs = [
         lambda x1, x2: jnp.sin(jnp.dot(jnp.sin(x1), x2)),
         lambda r1, r2: r1 & r2,
         lambda x1, x2: (x1.shape and x2.shape and
+                        not (x1.ndim >= 2 and x2.ndim > 2) and
                         x1.shape[-1] == x2.shape[-2 if x2.ndim > 1 else 0])),
     FunSpec('relu', 1, lambda x: jax.nn.relu(x + 1) - 1, lambda r: r),
 ]

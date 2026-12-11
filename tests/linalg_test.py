@@ -29,6 +29,7 @@ from jax import lax
 from jax import numpy as jnp
 from jax import scipy as jsp
 from jax._src import config
+from jax._src import deprecations
 from jax._src.lax import linalg as lax_linalg
 from jax._src.lib import cuda_versions
 from jax._src import test_util as jtu
@@ -931,13 +932,32 @@ class NumpyLinalgTest(jtu.JaxTestCase):
   def testNumpyQrModes(self, shape, dtype, mode):
     rng = jtu.rand_default(self.rng())
     jnp_func = partial(jax.numpy.linalg.qr, mode=mode)
-    np_func = partial(np.linalg.qr, mode=mode)
+    np_mode = "reduced" if mode == "full" else mode
+    np_func = partial(np.linalg.qr, mode=np_mode)
     if mode == "full":
-      np_func = jtu.ignore_warning(category=DeprecationWarning, message="The 'full' option.*")(np_func)
+      if deprecations.is_accelerated("jax-numpy-linalg-qr-mode-full"):
+        self.skipTest("jnp.linalg.qr mode='full' deprecation is accelerated")
+      jnp_func = jtu.ignore_warning(
+          category=DeprecationWarning,
+          message="jnp.linalg.qr: mode='full' is deprecated.*",
+      )(jnp_func)
     args_maker = lambda: [rng(shape, dtype)]
     self._CheckAgainstNumpy(np_func, jnp_func, args_maker, rtol=1e-5, atol=1e-5,
                             check_dtypes=(mode != "raw"))
     self._CompileAndCheck(jnp_func, args_maker)
+
+  def testQrModeFullDeprecation(self):
+    a = jnp.ones((3, 4), dtype=jnp.float32)
+    with self.assertDeprecationWarnsOrRaises(
+        "jax-numpy-linalg-qr-mode-full",
+        "jnp.linalg.qr: mode='full' is deprecated.*",
+    ):
+      jnp.linalg.qr(a, mode="full")
+    with self.assertDeprecationWarnsOrRaises(
+        "jax-numpy-linalg-qr-mode-full",
+        "jnp.linalg.qr: mode='full' is deprecated.*",
+    ):
+      jax.jit(jnp.linalg.qr, static_argnames=("mode",))(a, mode="full")
 
   @jtu.sample_product(
     shape=[(0, 0), (2, 0), (0, 2), (3, 3), (3, 4), (2, 10, 5),
@@ -1314,10 +1334,6 @@ class NumpyLinalgTest(jtu.JaxTestCase):
     self._CheckAgainstNumpy(np_fun, jnp_fun_numpy_resid, args_maker, check_dtypes=False, tol=tol)
     self._CompileAndCheck(jnp_fun, args_maker, atol=tol, rtol=tol)
 
-    # Disabled because grad is flaky for low-rank inputs.
-    # TODO:
-    # jtu.check_grads(lambda *args: jnp_fun(*args)[0], args_maker(), order=2, atol=1e-2, rtol=1e-2)
-
   @jtu.sample_product(
       shape=[(2, 1), (2, 2), (1, 2)]
   )
@@ -1327,6 +1343,61 @@ class NumpyLinalgTest(jtu.JaxTestCase):
     np_fun = np.linalg.lstsq
     jnp_fun = partial(jnp.linalg.lstsq, numpy_resid=True)
     self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker, check_dtypes=False)
+
+  @jtu.sample_product(
+    [dict(lhs_shape=lhs_shape, rhs_shape=rhs_shape)
+      for lhs_shape, rhs_shape in [
+          ((6, 4), (6,)),
+          ((4, 4), (4, 2)),
+          ((4, 6), (4,)),
+      ]
+    ],
+    dtype=float_types + complex_types,
+  )
+  def testLstsqGrad(self, lhs_shape, rhs_shape, dtype):
+    rng = jtu.rand_default(self.rng())
+    def jnp_fun(a, b):
+      x, _, _, s = jnp.linalg.lstsq(a, b)
+      return x, s
+    args = [rng(lhs_shape, dtype), rng(rhs_shape, dtype)]
+    # A smaller step than the default, as in testSVDGrad, since the singular
+    # values curve more than x and float32 central differences miss by ~5%.
+    jtu.check_grads(jnp_fun, args, 1, atol=1e-2, rtol=1e-2, eps=1.0 / 512)
+
+  @jtu.sample_product(
+    case=["orthonormal", "one_hot", "spd", "underdetermined", "rank_deficient"],
+    dtype=float_types,
+  )
+  def testLstsqGradRepeatedSingularValues(self, case, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/10805
+    rng = self.rng()
+    if case == "orthonormal":
+      a = 2 * np.linalg.qr(rng.randn(6, 3))[0]
+    elif case == "one_hot":
+      a = np.kron(np.eye(3), np.ones((2, 1)))
+    elif case == "spd":
+      q = np.linalg.qr(rng.randn(4, 4))[0]
+      a = q @ np.diag([1., 1., 2., 3.]) @ q.T
+    elif case == "underdetermined":
+      # With m < n, the (I - pinv(a) @ a) term of the JVP is nonzero.
+      a = 2 * np.linalg.qr(rng.randn(6, 3))[0].T
+    else:
+      # The zero singular value is cut off by rcond.
+      q = np.linalg.qr(rng.randn(4, 4))[0]
+      a = q @ np.diag([0., 1., 1., 2.]) @ q.T
+    a = a.astype(dtype)
+    b = rng.randn(a.shape[0]).astype(dtype)
+    jnp_fun = lambda a, b: jnp.linalg.lstsq(a, b)[0]
+    if case != "rank_deficient":
+      # Finite differences would step off the rank-deficient matrix, where the
+      # derivative is not continuous.
+      jtu.check_grads(jnp_fun, (a, b), 1, atol=1e-2, rtol=1e-2)
+    # The derivative of pinv is already stable for repeated singular values.
+    pinv_fun = lambda a, b: jnp.matmul(jnp.linalg.pinv(a), b,
+                                       precision=lax.Precision.HIGHEST)
+    tol = {np.float32: 1e-4, np.float64: 1e-10}
+    self.assertAllClose(jax.jacrev(jnp_fun)(a, b), jax.jacrev(pinv_fun)(a, b),
+                        atol=tol, rtol=tol)
 
   # Regression test for incorrect type for eigenvalues of a complex matrix.
   def testIssue669(self):
@@ -2230,6 +2301,11 @@ class ScipyLinalgTest(jtu.JaxTestCase):
     n=[1, 4, 5, 20, 50, 100],
     dtype=float_types + complex_types,
   )
+  # TODO(phawkins): Remove when minimum SciPy >= 2.0.0 (scipy/scipy#26590).
+  @jtu.ignore_warning(
+      category=DeprecationWarning,
+      message=r"numpy\.isfortran is deprecated",
+  )
   def testExpmFrechet(self, n, dtype):
     rng = jtu.rand_small(self.rng())
     if dtype == np.float64 or dtype == np.complex128:
@@ -2317,6 +2393,38 @@ class ScipyLinalgTest(jtu.JaxTestCase):
       self.assertFalse(np.any((subdiag[:-1] != 0) & (subdiag[1:] != 0)))
     self._CompileAndCheck(jsp.linalg.schur, args_maker)
 
+  def _make_schur_pair(self, rng, shape, dtype):
+    batch_shape, mat_shape = shape[:-2], shape[-2:]
+    if not batch_shape:
+      t, z = osp.linalg.schur(rng(mat_shape, dtype))
+      return t.astype(dtype, copy=False), z.astype(dtype, copy=False)
+    count = int(np.prod(batch_shape))
+    pairs = [osp.linalg.schur(rng(mat_shape, dtype)) for _ in range(count)]
+    t = np.stack([p[0] for p in pairs]).reshape(shape).astype(dtype, copy=False)
+    z = np.stack([p[1] for p in pairs]).reshape(shape).astype(dtype, copy=False)
+    return t, z
+
+  def _check_csf_invariants(self, t, z, tc, zc, dtype):
+    expected_shape = np.broadcast_shapes(t.shape, z.shape)
+    expected_dtype = np.result_type(dtype, np.complex64)
+    self.assertEqual(tc.shape, expected_shape)
+    self.assertEqual(zc.shape, expected_shape)
+    self.assertEqual(tc.dtype, expected_dtype)
+    self.assertEqual(zc.dtype, expected_dtype)
+    eps = np.finfo(dtype).eps
+    t_c = np.asarray(t, dtype=expected_dtype)
+    z_c = np.asarray(z, dtype=expected_dtype)
+    expected_a = z_c @ t_c @ np.swapaxes(np.conj(z_c), -1, -2)
+    actual_a = zc @ tc @ jnp.swapaxes(jnp.conj(zc), -1, -2)
+    self.assertAllClose(actual_a, expected_a, atol=600 * eps)
+    eye = np.broadcast_to(
+        np.eye(expected_shape[-1], dtype=expected_dtype), expected_shape
+    )
+    self.assertAllClose(
+        zc @ jnp.swapaxes(jnp.conj(zc), -1, -2), eye, atol=100 * eps
+    )
+    self.assertArraysEqual(np.tril(tc, -1), np.zeros_like(tc))
+
   @jtu.sample_product(
     shape=[(1, 1), (4, 4), (15, 15), (50, 50), (100, 100)],
     dtype=float_types + complex_types,
@@ -2324,11 +2432,10 @@ class ScipyLinalgTest(jtu.JaxTestCase):
   @jtu.run_on_devices("cpu")
   def testRsf2csf(self, shape, dtype):
     rng = jtu.rand_default(self.rng())
-    args_maker = lambda: [rng(shape, dtype), rng(shape, dtype)]
-    tol = 3e-5
-    self._CheckAgainstNumpy(
-        osp.linalg.rsf2csf, jsp.linalg.rsf2csf, args_maker, tol=tol
-    )
+    t, z = self._make_schur_pair(rng, shape, dtype)
+    args_maker = lambda: [t, z]
+    tc, zc = jsp.linalg.rsf2csf(t, z)
+    self._check_csf_invariants(t, z, tc, zc, dtype)
     self._CompileAndCheck(jsp.linalg.rsf2csf, args_maker)
 
   @jtu.sample_product(
@@ -2347,12 +2454,15 @@ class ScipyLinalgTest(jtu.JaxTestCase):
   @jtu.run_on_devices("cpu")
   @jax.numpy_rank_promotion('allow')  # This test explicitly exercises implicit rank promotion.
   def testRsf2csfBroadcast(self, t_shape, z_shape, dtype):
-    if scipy_version < (1, 16, 0):
-      self.skipTest("scipy.linalg.rsf2csf batch broadcasting requires scipy >= 1.16")
     rng = jtu.rand_default(self.rng())
-    args_maker = lambda: [rng(t_shape, dtype), rng(z_shape, dtype)]
-    self._CheckAgainstNumpy(osp.linalg.rsf2csf, jsp.linalg.rsf2csf,
-                            args_maker, tol=3e-5)
+    if t_shape == z_shape:
+      t, z = self._make_schur_pair(rng, t_shape, dtype)
+    else:
+      t, _ = self._make_schur_pair(rng, t_shape, dtype)
+      _, z = self._make_schur_pair(rng, z_shape, dtype)
+    args_maker = lambda: [t, z]
+    tc, zc = jsp.linalg.rsf2csf(t, z)
+    self._check_csf_invariants(t, z, tc, zc, dtype)
     self._CompileAndCheck(jsp.linalg.rsf2csf, args_maker)
 
   @jtu.sample_product(
@@ -2381,6 +2491,11 @@ class ScipyLinalgTest(jtu.JaxTestCase):
   # funm uses jax.scipy.linalg.schur which is implemented for a CPU
   # backend only, so tests on GPU and TPU backends are skipped here
   @jtu.run_on_devices("cpu")
+  # TODO(phawkins): Remove when minimum SciPy >= 2.0.0 (scipy/scipy#26590).
+  @jtu.ignore_warning(
+      category=DeprecationWarning,
+      message=r"numpy\.isfortran is deprecated",
+  )
   def testFunm(self, shape, dtype, disp):
 
     def func(x):

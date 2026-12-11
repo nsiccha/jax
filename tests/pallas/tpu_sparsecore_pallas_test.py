@@ -1071,15 +1071,25 @@ class VectorSubcoreTest(PallasSCTest):
     with self.assertRaisesRegex(NotImplementedError, "must be in VMEM, got HBM"):
       kernel(x, indices)
 
-  def test_load_gather_1d(self):
+  @parameterized.parameters(False, True)
+  def test_load_gather_1d(self, use_core_memory_space):
     x = jnp.arange(self.num_lanes)
     indices = jax.random.permutation(
         jax.random.key(42), jnp.arange(self.num_lanes)
     )
+    mesh = plsc.VectorSubcoreMesh(
+        core_axis_name="core", subcore_axis_name="subcore", num_cores=1
+    )
+    scratch = pltpu.VMEM.like(x)
+    if use_core_memory_space:
+      scratch = scratch @ mesh
 
-    @self.vector_subcore_kernel(out_shape=x)
-    def kernel(x_ref, indices_ref, o_ref):
-      o_ref[...] = plsc.load_gather(x_ref, [indices_ref[...]])
+    @self.vector_subcore_kernel(
+        out_shape=x, mesh=mesh, scratch_shapes=[scratch]
+    )
+    def kernel(x_ref, indices_ref, o_ref, scratch_ref):
+      scratch_ref[...] = x_ref[...]
+      o_ref[...] = plsc.load_gather(scratch_ref, [indices_ref[...]])
 
     np.testing.assert_array_equal(kernel(x, indices), x[indices])
 
@@ -1653,15 +1663,23 @@ class VectorSubcoreTest(PallasSCTest):
     ):
       kernel_indivisible(x)
 
-  def test_iota(self):
-    key = jax.random.key(42)
-    x = jax.random.randint(key, [self.num_lanes], 0, 100)
+  @parameterized.product(
+      (
+          dict(shape=(64,), dimension=0),
+          dict(shape=(4, 64), dimension=0),
+          dict(shape=(4, 64), dimension=1),
+          dict(shape=(2, 3, 16), dimension=1),
+      ),
+      dtype=(jnp.int32, jnp.uint32),
+  )
+  def test_iota(self, shape, dimension, dtype):
+    @self.vector_subcore_kernel(out_shape=jax.ShapeDtypeStruct(shape, dtype))
+    def kernel(o_ref):
+      o_ref[...] = lax.broadcasted_iota(dtype, shape, dimension)
 
-    @self.vector_subcore_kernel(out_shape=x)
-    def kernel(x_ref, o_ref):
-      o_ref[...] = jnp.arange(self.num_lanes) + x_ref[...]
-
-    np.testing.assert_array_equal(kernel(x), x + np.arange(self.num_lanes))
+    np.testing.assert_array_equal(
+        kernel(), lax.broadcasted_iota(dtype, shape, dimension)
+    )
 
   def test_write_to_transformed_ref(self):
     x = jnp.arange(2 * self.num_lanes)
@@ -1766,8 +1784,14 @@ class VectorSubcoreTest(PallasSCTest):
     ):
       _ = kernel()
 
-  @parameterized.parameters("mixed", "all_zero", "all_one")
-  def test_ffs(self, case):
+  @parameterized.product(
+      case=["mixed", "all_zero", "all_one"],
+      needs_layout_passes=[False, True],
+  )
+  def test_ffs(self, case, needs_layout_passes):
+    if needs_layout_passes:
+      if not jtu.is_libtpu_at_least("0.0.55"):
+        self.skipTest("Requires libtpu >= 0.0.55")
     nl = self.num_lanes
     if case == "mixed":
       data = [0, 0, 1] + [0] * (nl - 3)
@@ -1784,7 +1808,9 @@ class VectorSubcoreTest(PallasSCTest):
 
     @self.vector_subcore_kernel(
         out_shape=x,
-        compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
+        compiler_params=pltpu.CompilerParams(
+            needs_layout_passes=needs_layout_passes
+        ),
     )
     def kernel(x_ref, o_ref):
       mask = x_ref[...] == 1
@@ -1792,6 +1818,48 @@ class VectorSubcoreTest(PallasSCTest):
       o_ref[...] = plsc.all_reduce_ffs(mask)
 
     np.testing.assert_array_equal(kernel(x), np.broadcast_to(expected, x.shape))
+
+  @parameterized.parameters(
+      (2, 0, 1),
+      (3, 0, 1),
+      (0, 5, 1),
+      (2, 3, 1),
+      (3, 3, 1),
+      (2, 0, 2),
+      (2, 2, 2),
+  )
+  def test_ffs_multi_vreg(self, num_vregs, remainder, reduce):
+    if not jtu.is_libtpu_at_least("0.0.55"):
+      self.skipTest("Requires libtpu >= 0.0.55")
+    size = num_vregs * self.num_lanes + remainder
+    out_size = size // reduce
+    in_block_size = math.ceil(size / self.num_lanes) * self.num_lanes
+    out_block_size = math.ceil(out_size / self.num_lanes) * self.num_lanes
+    rows = size + 1
+    r = np.arange(rows, dtype=np.int32)[:, None]
+    # Row i has its first set bit at i. The last row has no set bits within
+    # [:size] and expects size. Padding columns past size are set and must be
+    # ignored. E.g. for num_lanes=8, size=5 (in_block_size=8, rows=6):
+    #   [[1 1 1 1 1 | 1 1 1]   -> 0
+    #    [0 1 1 1 1 | 1 1 1]   -> 1
+    #    [0 0 1 1 1 | 1 1 1]   -> 2
+    #    [0 0 0 1 1 | 1 1 1]   -> 3
+    #    [0 0 0 0 1 | 1 1 1]   -> 4
+    #    [0 0 0 0 0 | 1 1 1]]  -> 5
+    data = (np.arange(in_block_size) >= r).astype(np.int32)
+    expected = np.broadcast_to(r, (rows, out_size))
+
+    @self.vector_subcore_kernel(
+        out_shape=jax.ShapeDtypeStruct((rows, out_block_size), jnp.int32),
+        grid=(rows,),
+        in_specs=[pl.BlockSpec((None, in_block_size), lambda i: (i, 0))],
+        out_specs=pl.BlockSpec((None, out_block_size), lambda i: (i, 0)),
+        compiler_params=pltpu.CompilerParams(needs_layout_passes=True),
+    )
+    def kernel(x_ref, o_ref):
+      o_ref[:out_size] = plsc.all_reduce_ffs(x_ref[:size] > 0, reduce=reduce)
+
+    np.testing.assert_array_equal(kernel(data)[:, :out_size], expected)
 
   def test_fetch_and_add(self):
     self.skip_if_tc_tiling("Needs a rewrite to support TC tiling")
@@ -2944,6 +3012,34 @@ class VectorSubcoreTest(PallasSCTest):
 
     np.testing.assert_array_equal(
         kernel(x, indices), jnp.take_along_axis(x, indices, axis=dim)
+    )
+
+  @parameterized.product(
+      (
+          dict(shape=(64,), slice_sizes=(16,), starts=(3,)),
+          dict(shape=(64,), slice_sizes=(16,), starts=(np.uint32(0xFFFFFFFF),)),
+          dict(shape=(4, 64), slice_sizes=(2, 64), starts=(1, 0)),
+          dict(shape=(4, 64), slice_sizes=(4, 16), starts=(0, 3)),
+          dict(shape=(4, 64), slice_sizes=(4, 1), starts=(0, 63)),
+          dict(shape=(4, 8, 64), slice_sizes=(2, 3, 16), starts=(1, -100, 100)),
+      ),
+      dtype=(jnp.int32, jnp.float32),
+  )
+  def test_dynamic_slice(self, shape, slice_sizes, starts, dtype):
+    x = jnp.arange(math.prod(shape), dtype=dtype).reshape(shape)
+    starts = jnp.array(starts)
+
+    @self.vector_subcore_kernel(
+        out_shape=jax.ShapeDtypeStruct(slice_sizes, dtype)
+    )
+    def kernel(starts_ref, x_ref, out_ref):
+      s = starts_ref[...]
+      idx = tuple(pl.ds(s[i], size) for i, size in enumerate(slice_sizes))
+      out_ref[...] = x_ref[...][idx]
+
+    padded_starts = jnp.pad(starts, (0, self.num_lanes - len(starts)))
+    np.testing.assert_array_equal(
+        kernel(padded_starts, x), lax.dynamic_slice(x, starts, slice_sizes)
     )
 
   @parameterized.product(

@@ -2180,11 +2180,18 @@ def _with_explicit_indices_hint(body):
         try:
           inspect.signature(body).bind(*args)
         except TypeError:
-          e.add_note(
+          note = (
               "pltpu.emit_pipeline passes a pltpu.PipelineStep as the first "
-              "body argument. Use it instead of pl.program_id, or temporarily "
-              "enable the old behavior with _explicit_indices=False."
+              "body argument. Use it instead of pl.program_id"
           )
+          if not deprecations.is_accelerated(
+              "jax-pallas-tpu-emit-pipeline-indices"
+          ):
+            note += (
+                ", or temporarily enable the old behavior with"
+                " _explicit_indices=False"
+            )
+          e.add_note(note + ".")
       raise
 
   return wrapper
@@ -2976,9 +2983,12 @@ def _emit_pipeline_lowering_rule(
 
 def _emit_pipeline_is_high(*avals, body_jaxpr, grid_mapping, args_tree, **_):
   # Check that the index_maps jaxpr or consts are not high.
-  if (any(bm.index_map_jaxpr.is_high for bm in grid_mapping.block_mappings)
-      or any(any(c.is_high for c in bm.index_map_jaxpr.consts)
-             for bm in grid_mapping.block_mappings)):
+  if any(
+      bm.index_map_jaxpr.is_high for bm in grid_mapping.block_mappings
+  ) or any(
+      any(jax_core.typeof(c).is_high for c in bm.index_map_jaxpr.consts)
+      for bm in grid_mapping.block_mappings
+  ):
     raise NotImplementedError("Grid mapping with hijax index maps are not"
                               f" currently supported. Got {grid_mapping=}")
 

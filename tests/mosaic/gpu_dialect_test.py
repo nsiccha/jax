@@ -326,9 +326,7 @@ class DialectTest(MosaicGpuTest):
       )
       mgpu.dialect.tcgen05_commit_arrive(barrier)
       mgpu.dialect.tcgen05_commit_arrive(barrier, predicate=pred)
-      # TODO(bchetioui): remove `hasattr` check once minimum jaxlib version is >= 0.12.1.
-      if hasattr(mgpu.dialect.TcGen05CommitArriveOp, "commit_a_read_only"):
-        mgpu.dialect.tcgen05_commit_arrive(barrier, commit_a_read_only=True)
+      mgpu.dialect.tcgen05_commit_arrive(barrier, commit_a_read_only=True)
     self.assertTrue(self.module.operation.verify())
 
   def test_async_load_op_source_and_dest_must_have_same_element_type(self):
@@ -1757,6 +1755,35 @@ ir.MLIRError,
           ir.MLIRError, "Operand shape does not match result shape"
       ):
         mgpu.dialect.vector_concat([x, y], 0)
+
+  def test_mulf_mixed_dtypes(self):
+    # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect, "mulf"):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+    with ir.InsertionPoint(self.module.body):
+      x, y = undefs(
+          ir.VectorType.get([128], ir.Float4E2M1FNType.get()),
+          ir.VectorType.get([128], ir.Float8E4M3FNType.get()),
+      )
+      out_ty = ir.VectorType.get([128], ir.Float8E5M2Type.get())
+      mgpu.dialect.mulf(out_ty, x, y)
+    self.assertTrue(self.module.operation.verify())
+
+  def test_mulf_shape_mismatch(self):
+    # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect, "mulf"):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+    with ir.InsertionPoint(self.module.body):
+      x, y = undefs(
+          ir.VectorType.get([128], ir.Float4E2M1FNType.get()),
+          ir.VectorType.get([64], ir.Float8E4M3FNType.get()),
+      )
+      out_ty = ir.VectorType.get([128], ir.Float8E4M3FNType.get())
+      mgpu.dialect.mulf(out_ty, x, y)
+    with self.assertRaisesRegex(
+        ir.MLIRError, "lhs, rhs, and result must have the same shape"
+    ):
+      self.module.operation.verify()
 
   def test_custom_primitive_op_args_must_match_args_of_terminator(self):
     with ir.InsertionPoint(self.module.body):

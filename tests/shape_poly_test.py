@@ -1234,6 +1234,17 @@ class DimExprTest(jtu.JaxTestCase):
       _ = shape_poly.symbolic_shape(
           "a1", constraints=("a1 >= a1 + 1",))
 
+  def test_hessenberg_symbolic_last_dim_error(self):
+    # The error message used to read ``a.shape`` from the MLIR value and
+    # crashed with AttributeError instead of raising the intended ValueError.
+    b, = export.symbolic_shape("b")
+    with self.assertRaisesRegex(
+        ValueError,
+        "hessenberg requires the last dimension of a to be constant, "
+        r"got a.shape of \(b, b\)"):
+      export.export(jax.jit(lax.linalg.hessenberg), platforms=("cpu",))(
+          jax.ShapeDtypeStruct((b, b), jnp.float32))
+
   def test_constraints_unsat_terms(self):
     with self.assertRaisesRegex(ValueError,
                                 "Unsatisfiable constraint"):
@@ -2550,6 +2561,12 @@ _POLY_SHAPE_TEST_HARNESSES = [
                 lambda x: lax_internal._delta(_f32, x.shape, axes=(0, 1)) + x,
                 arg_descriptors=[RandArg((3, 1), _f32)],
                 polymorphic_shapes=["b, ..."]),
+    PolyHarness("detrend", "linear_error",
+                jax.scipy.signal.detrend,
+                arg_descriptors=[RandArg((8,), _f32)],
+                polymorphic_shapes=["b"],
+                expect_error=(core.InconclusiveDimensionOperation,
+                              "is inconclusive")),
     PolyHarness("dot_general", "",
                 lambda lhs, rhs: lax.dot_general(lhs, rhs,
                                                  dimension_numbers=(((2,), (1,)), ((0,), (0,)))),
@@ -2667,7 +2684,7 @@ _POLY_SHAPE_TEST_HARNESSES = [
                 lambda x, y: jnp.einsum("ab,cb->ac", x, y),
                 arg_descriptors=[RandArg((2, 3), _f32), RandArg((2, 3), _f32)],
                 polymorphic_shapes=["(2, b0)", "(2, b1)"],
-                expect_error=(AssertionError,
+                expect_error=(ValueError,
                               "Incompatible reduction dimensions")),
     PolyHarness("eye", "N=poly_M=None",
                 lambda x: jnp.eye(x.shape[0], dtype=_f32) + x,
@@ -3065,6 +3082,15 @@ _POLY_SHAPE_TEST_HARNESSES = [
           ((2, 3, 4, 5), "b1, b2, m, n", ["m <= n", "m <= 32", "n <= 32"]),
       ]
     ],
+    # Without size bounds, CUDA/ROCm select gesvd during export.
+    # OneAPI uses gesvd by default regardless of size bounds.
+    PolyHarness(
+        "svd", "symbolic_matrix",
+        lambda x: lax.linalg.svd(
+            x, full_matrices=True, compute_uv=False),
+        arg_descriptors=[RandArg((2, 3, 4, 5), np.float32)],
+        polymorphic_shapes=["b1, b2, m, n"],
+        symbolic_constraints=["m <= n"]),
     [ # Ragged dot
       # Mode 1: Ragged non-contracting.
       # lhs=[m,k], rhs=[g,k,n], group_sizes=[g] -> [m,n]
@@ -3697,6 +3723,16 @@ _POLY_SHAPE_TEST_HARNESSES = [
           (False, (4, 4), (5, 4), "k, k", "m, k"),
       ]
     ],
+    PolyHarness("unstack", "axis=1",
+                lambda x: jnp.unstack(x, axis=1),
+                arg_descriptors=[RandArg((2, 3), _f32)],
+                polymorphic_shapes=["b, ..."]),
+    PolyHarness("unstack", "poly_axis_error",
+                lambda x: jnp.unstack(x, axis=0),
+                arg_descriptors=[RandArg((2, 3), _f32)],
+                polymorphic_shapes=["b, ..."],
+                expect_error=(ValueError,
+                              "unstack requires a constant size")),
     [
         PolyHarness("var",
                     f"{axis=}_{keepdims=}_where=None",

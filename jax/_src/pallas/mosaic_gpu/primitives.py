@@ -1309,8 +1309,7 @@ def _copy_gmem_to_smem_lowering(
     window_lower_bounds, window_upper_bounds = zip(
         *im2col_params["window_start_bounds"], strict=True
     )
-    # TODO(slebedev): Remove the ignore once the minimum jaxlib is >0.12.0.
-    mgpu.dialect.async_load_im2col(  # pyrefly: ignore[missing-attribute]
+    mgpu.dialect.async_load_im2col(
         src,
         dst,
         barrier_ref,
@@ -2773,7 +2772,21 @@ def _tcgen05_mma_abstract_eval(acc, a, b, accumulate,
                                arrive,
                                scaled,
                                sparse):
-  del accumulate, acc_transforms_tree, a_transforms_tree, b_transforms_tree, barrier_transforms_tree
+  del accumulate, b_transforms_tree, barrier_transforms_tree
+
+  transforms_offset = int(arrive) + (2 if scaled else 0) + int(sparse)
+  acc_transforms_leaves, a_transforms_leaves, _ = util.split_list(
+      barrier_scales_and_transforms_leaves[transforms_offset:],
+      [acc_transforms_tree.num_leaves, a_transforms_tree.num_leaves],
+  )
+  acc = state.transform_type(
+      acc_transforms_tree.unflatten(acc_transforms_leaves), acc
+  )
+  a = state.transform_type(
+      a_transforms_tree.unflatten(a_transforms_leaves), a
+  )
+  assert isinstance(acc, state_types.AbstractRef)
+  assert isinstance(a, state_types.AbstractRef)
 
   if acc.memory_space != gpu_core.TMEM:
     raise ValueError("Accumulator must be a TMEM Ref.")
@@ -3311,16 +3324,11 @@ def _tcgen05_commit_arrive_lowering(
   if ctx.module_ctx.lowering_semantics == mgpu.LoweringSemantics.Warpgroup:
     assert isinstance(barrier_ref, mgpu.DialectBarrierRef)
     memref = barrier_ref.as_barrier_memref()
-    # TODO(bchetioui): remove `hasattr` check once minimum jaxlib version is >= 0.12.1.
-    if commit_a_read_only and not hasattr(
-        mgpu.dialect.TcGen05CommitArriveOp, "commit_a_read_only"
-    ):
-      raise NotImplementedError("commit_a_read_only requires jaxlib >= 0.12.1.")
-    extra_kwargs: dict[str, Any] = (
-        {"commit_a_read_only": True} if commit_a_read_only else {}
-    )
     mgpu.dialect.tcgen05_commit_arrive(
-        memref, collective=collective, predicate=predicate, **extra_kwargs
+        memref,
+        collective=collective,
+        predicate=predicate,
+        commit_a_read_only=commit_a_read_only,
     )
   else:
     assert isinstance(barrier_ref, mgpu.BarrierRef)

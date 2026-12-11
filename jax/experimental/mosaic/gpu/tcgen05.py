@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-import contextlib
 import dataclasses
 import math
 from typing import Any, Literal, cast, overload
@@ -405,12 +404,10 @@ def mma(
   # K is covered by a sequence of instructions issued in `_do_mma`, while N may
   # be split into multiple instruction groups.
   assert m in (64, 128)
-  # K must be a multiple of the swizzle (for both A and B).
-  required_k_multiple = (
-      8
-      * max(a_swizzle * (1 + is_sparse), b_swizzle)
-      // utils.bitwidth(a_element_type)
-  )
+  # By default, every instruction consumes 32B of A and B along K (twice as
+  # many K elements if sparse).
+  base_instr_k = (1 + is_sparse) * 8 * 32 // utils.bitwidth(a_element_type)
+  required_k_multiple = base_instr_k
   if is_sparse and required_k_multiple < 64:
     # This is a limitation of the implementation below. We could relax it if we
     # ever need to support k=32.
@@ -655,12 +652,8 @@ def mma(
   else:
     a_scale_addr = b_scale_addr = None
     a_scale_m_stride = b_scale_n_stride = None
-  # By default, every instruction consumes 32B of A and B along K (twice as
-  # many K elements if sparse).
   # TODO(allanrenucci): Support larger K values on newer hardware
-  supported_instr_ks = {
-      (1 + is_sparse) * 8 * 32 // utils.bitwidth(mma_a_element_type)
-  }
+  supported_instr_ks = {base_instr_k}
   arch = utils.get_arch()
   # Dense 4-bit block-scaled MMA can issue larger steps than K=64 (32B).
   if (
@@ -975,11 +968,8 @@ def commit_arrive(
         "barrier must be a Mosaic barrier or a SMEM pointer, got:"
         f" {barrier.type}"
     )
-  if predicate is None:
-    predicate_ctx = contextlib.nullcontext()
-  else:
-    predicate_ctx = utils.when(predicate)
-  mod = ".smem.a.read" if commit_a_read_only else ""
+
+  ptx_mod = ".sync_restrict::shared::read::mma::a" if commit_a_read_only else ""
   if collective:
     if ctx is None:
       raise ValueError("ctx must be provided for collective barriers")
@@ -995,24 +985,20 @@ def commit_arrive(
       block_idx = arith.index_castui(i16, utils.cluster_idx())
       even_block_idx = arith.andi(block_idx, arith.constant(i16, ~1))
       mask = arith.shli(arith.constant(i16, 0b11), even_block_idx)
-    # We emit the LLVM intrinsic directly instead of using inline PTX because
-    # there seems to be a miscompilation when using inline PTX. The main
-    # difference is that, when we use a llvm.inline_asm block, the generated
-    # PTX stores the address of the barrier in a register, while otherwise the
-    # instruction is emitted with the immediate `[__dynamic_smem+0x0FF537]` as
-    # the barrier address.
-    #
-    # While it seems like this shouldn't change anything, it appears that ptxas
-    # messes up in that case, producing incorrect code.
-    with predicate_ctx:
-      llvm.call_intrinsic(
-          None, f"llvm.nvvm.tcgen05.commit{mod}.mc.cg2", [barrier, mask], [], []
-      )
+    utils.inline_ptx(
+        f"tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster{ptx_mod}.multicast::cluster.b64 [$0], $1;",
+        barrier,
+        mask,
+        predicate=predicate,
+        convergent=True,
+    )
   else:
-    with predicate_ctx:
-      llvm.call_intrinsic(
-          None, f"llvm.nvvm.tcgen05.commit{mod}.cg1", [barrier], [], []
-      )
+    utils.inline_ptx(
+        f"tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster{ptx_mod}.b64 [$0];",
+        barrier,
+        predicate=predicate,
+        convergent=True,
+    )
 
 
 def supports_tmem_alloc_expanded_columns() -> bool:

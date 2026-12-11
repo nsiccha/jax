@@ -192,6 +192,14 @@ jax_py_test(
 )
 
 jax_multiplatform_test(
+    name = "async_dus_test",
+    srcs = ["async_dus_test.py"],
+    deps = ["//jax/experimental:overlap"] + py_deps([
+        "absl/testing",
+    ]),
+)
+
+jax_multiplatform_test(
     name = "batching_test",
     srcs = ["batching_test.py"],
     backend_tags = {
@@ -378,6 +386,7 @@ jax_multiplatform_test(
     name = "fft_test",
     srcs = ["fft_test.py"],
     backend_tags = {
+        "cpu": ["notsan"],  # Times out on CPU with tsan.
         "gpu": ["noasan"],
         "tpu": [
             "noasan",
@@ -776,6 +785,7 @@ jax_multiplatform_test(
     backend_tags = {
         "cpu": [
             "noasan",  # Test times out.
+            "nomsan",  # Test times out.
             "notsan",  # Test times out.
         ],
     },
@@ -924,11 +934,6 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "reduction_order_test",
     srcs = ["reduction_order_test.py"],
-    shard_count = {
-        "cpu": 4,
-        "gpu": 4,
-        "tpu": 4,
-    },
     deps = [
         "//jax/_src:reduction_order",
     ] + py_deps([
@@ -938,17 +943,16 @@ jax_multiplatform_test(
 )
 
 jax_multiplatform_test(
-    name = "reduction_order_sharding_test",
-    srcs = ["reduction_order_sharding_test.py"],
-    shard_count = {
-        "cpu": 4,
-        "gpu": 4,
-        "tpu": 4,
-    },
+    name = "rng_order_test",
+    srcs = ["rng_order_test.py"],
     deps = [
-        "//jax/_src:core",
-        "//jax/_src:mesh",
-        "//jax/_src:reduction_order",
+        "//jax/_src:random",
+        "//jax/_src:rng_order",
+        "//jax/_src/pallas/fuser:block_spec",
+        "//jax/_src/pallas/mosaic:core",
+        "//jax/_src/pallas/mosaic:lowering",
+        "//jax/experimental:pallas",
+        "//jax/experimental:pallas_tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1235,6 +1239,7 @@ jax_multiplatform_test(
             "notsan",  # Times out.
         ],
         "cpu": [
+            "cpu:4",
             "noasan",
             "nomsan",
             "notsan",  # Times out.
@@ -1358,6 +1363,7 @@ jax_multiplatform_test(
     backend_tags = {
         "cpu": [
             "noasan",
+            "nomsan",  # Times out under msan.
         ],
         "gpu": [
             "noasan",  # Times out under asan.
@@ -1820,6 +1826,7 @@ jax_multiplatform_test(
     backend_tags = {
         "cpu": [
             "noasan",  # Times out under asan
+            "nomsan",  # Times out under msan
             "notsan",  # Times out under tsan
         ],
         "tpu": [
@@ -1829,7 +1836,13 @@ jax_multiplatform_test(
     },
     shard_count = {
         "cpu": 5,
-        "gpu": 20,
+        "gpu": if_oss(
+            20,
+            google_value = select({
+                "//tools/cpp:asan_build": 40,  # Too slow under asan.
+                "//conditions:default": 20,
+            }),
+        ),
         "tpu": 10,
     },
     deps = [
@@ -2573,7 +2586,13 @@ jax_multiplatform_test(
     srcs = ["scaled_matmul_stablehlo_test.py"],
     enable_backends = ["gpu"],
     shard_count = {
-        "gpu": 4,
+        "gpu": if_oss(
+            4,
+            google_value = select({
+                "//tools/cpp:asan_build": 10,  # Too slow under asan.
+                "//conditions:default": 4,
+            }),
+        ),
     },
     tags = [
         "multiaccelerator",

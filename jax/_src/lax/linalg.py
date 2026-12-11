@@ -1424,7 +1424,7 @@ def _hessenberg_cpu_lowering(ctx, a):
   n = a_aval.shape[-1]
   if not core.is_constant_dim(n):
     raise ValueError("hessenberg requires the last dimension of a to be "
-                     f"constant, got a.shape of {a.shape}.")
+                     f"constant, got a.shape of {a_aval.shape}.")
   target_name = lapack.prepare_lapack_call("gehrd_ffi", a_aval.dtype)
   avals_out = [*ctx.avals_out, ShapedArray(batch_dims, np.int32)]
   rule = _linalg_ffi_lowering(target_name, avals_out=avals_out,
@@ -2633,7 +2633,10 @@ def _svd_gpu_sub_lowering(ctx, operand, *, full_matrices, compute_uv,
     kwargs = {"transposed": False}
   elif impl in (_GpuSvdImpl.QR_GESVD, _GpuSvdImpl.GESVD):
     target_name = f"{target_name_prefix}solver_gesvd_ffi"
-    transposed = m < n
+    try:
+      transposed = m < n
+    except core.InconclusiveDimensionOperation:
+      transposed = m <= n
     kwargs = {"transposed": transposed}
     if transposed:
       column_major = False

@@ -49,7 +49,15 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 * Breaking changes
   * JAX now requires ml_dtypes version 0.7.0 or newer.
 * Deprecations
+  * Calling {func}`jax.numpy.dot` with `a.ndim >= 2` and `b.ndim > 2` is now
+    deprecated (following NumPy 2.6). Use {func}`jax.numpy.tensordot` with
+    `axes=(-1, -2)` to preserve the current behavior, or
+    {func}`jax.numpy.matmul` for batched matrix multiplication.
+  * Passing `mode="full"` to {func}`jax.numpy.linalg.qr` is now deprecated in
+    favor of `mode="reduced"` (following its removal in NumPy 2.6).
 * Changes
+  * Operations in {func}`jax.custom_vjp` backward rules now include their
+    backward-rule source frames ahead of the forward call site.
   * Rewrote {mod}`jax.scipy.stats.truncnorm` (`logpdf`, `pdf`, `logcdf`, `cdf`,
     `logsf`, and `sf`) with custom derivatives, improving accuracy on narrow
     intervals and in the tails, avoiding upfront broadcasting of `(a, b)` to
@@ -89,6 +97,11 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     same layout as in SciPy ({jax-issue}`#42599`).
   * {func}`jax.numpy.polyfit` now accepts integer coordinates when using the
     default `rcond` ({jax-issue}`#43102`).
+  * {func}`jax.scipy.sparse.linalg.cg`, {func}`~jax.scipy.sparse.linalg.gmres`
+    and {func}`~jax.scipy.sparse.linalg.bicgstab` can now be differentiated in
+    reverse mode when used as the tangent solve of {func}`jax.lax.custom_root`
+    or inside a {func}`jax.custom_jvp` rule, which previously raised
+    `NotImplementedError` ({jax-issue}`#33872`, {jax-issue}`#5309`).
   * Fixed {mod}`jax.experimental.checkify` giving wrong gradients for, or
     failing to differentiate, a {func}`jax.custom_vjp` function that is called
     after a check, such as a {func}`jax.experimental.checkify.check`.

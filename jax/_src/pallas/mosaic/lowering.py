@@ -3080,7 +3080,7 @@ def _broadcast_to_lowering_rule(
     ctx: LoweringRuleContext, x, shape: Sequence[int]
 ):
   raise RuntimeError(
-      "`broadcast_to` is a Triton-specific primitive. Please consider using"
+      "`broadcast_to` is not supported on TPU. Please consider using"
       " `jnp.broadcast_to` instead."
   )
 
@@ -3201,6 +3201,57 @@ def jax_dot_dims_to_tpu_dot_dot_dims(
   return ir.Attribute.parse(tpu_dim_numbers_str)
 
 
+def _parse_dot_precision_attr(
+    ctx: LoweringRuleContext,
+    precision,
+    lhs_dtype: jnp.dtype,
+    rhs_dtype: jnp.dtype,
+) -> ir.Attribute | None:
+  if isinstance(precision, tuple):
+    if precision[0] != precision[1]:
+      raise NotImplementedError("Per-operand dot precision unsupported")
+    precision = precision[0]
+  if precision in (
+      lax.DotAlgorithmPreset.BF16_BF16_F32_X3,
+      lax.DotAlgorithmPreset.BF16_BF16_F32_X6,
+      lax.DotAlgorithmPreset.BF16_BF16_F32_X9,
+  ) and (
+      lhs_dtype not in (jnp.bfloat16, jnp.float32)
+      or rhs_dtype not in (jnp.bfloat16, jnp.float32)
+  ):
+    raise NotImplementedError(
+        f"Dot precision {precision} requires bfloat16 or float32 inputs,"
+        f" got {lhs_dtype} and {rhs_dtype}."
+    )
+  match precision:
+    case None | lax.Precision.DEFAULT:
+      return None
+    case lax.Precision.HIGH | lax.DotAlgorithmPreset.BF16_BF16_F32_X3:
+      attr = "#tpu.contract_precision<bf16x3>"
+    case lax.Precision.HIGHEST | lax.DotAlgorithmPreset.BF16_BF16_F32_X6:
+      attr = "#tpu.contract_precision<fp32>"
+    case lax.DotAlgorithmPreset.BF16_BF16_F32_X9:
+      # TODO(ivyzheng): Remove once jaxlib and libtpu versions are rolled up.
+      if (
+          ctx.forward_compatible
+          or xla_version < 97
+          or not ctx.is_libtpu_at_least("0.0.55")
+      ):
+        raise NotImplementedError(
+            "BF16_BF16_F32_X9 dot precision is not supported in"
+            " forward-compatible mode and requires a newer jaxlib"
+            f" (xla_version >= 97, got {xla_version}) and libtpu >= 0.0.55."
+        )
+      attr = "#tpu.contract_precision<bf16x9>"
+    case _:
+      raise NotImplementedError(f"Unsupported dot precision: {precision}")
+  # Multi-pass contraction in LowerToLLO requires f32 operands; when neither
+  # operand is f32, a single kBF16 pass is already exact.
+  if lhs_dtype != jnp.float32 and rhs_dtype != jnp.float32:
+    return None
+  return ir.Attribute.parse(attr)
+
+
 @register_lowering_rule(lax.dot_general_p)
 def _dot_general_lowering_rule(
     ctx: LoweringRuleContext,
@@ -3220,14 +3271,22 @@ def _dot_general_lowering_rule(
           " casting to a signed type before the dot operation."
       )
   (lhs_dims, rhs_dims), _ = dimension_numbers
+  lhs_aval, rhs_aval = ctx.avals_in
   (aval_out,) = ctx.avals_out
   out_type = ctx.aval_to_ir_type(aval_out)
-  assert isinstance(out_type, ir.ShapedType)
-  val_type = ir.ShapedType(out_type).element_type
+  # tpu.matmul requires a 32-bit accumulator; accumulate in f32 and truncate for
+  # bf16 outputs (likewise for the VPU matvec fast path).
+  acc_dtype = jnp.float32 if aval_out.dtype == jnp.bfloat16 else aval_out.dtype
+  acc_type = (
+      out_type
+      if acc_dtype == aval_out.dtype
+      else ctx.aval_to_ir_type(aval_out.update(dtype=acc_dtype))
+  )
+  assert isinstance(acc_type, ir.ShapedType)
+  val_type = ir.ShapedType(acc_type).element_type
   if any(
       isinstance(val_type, cls)
       for cls in [
-          ir.BF16Type,
           ir.F32Type,
           ir.Float8E5M2Type,
           ir.Float8E4M3FNType,
@@ -3238,57 +3297,34 @@ def _dot_general_lowering_rule(
   elif isinstance(val_type, ir.IntegerType):
     val = ir.IntegerAttr.get(val_type, 0)
   else:
-    raise NotImplementedError(ctx.avals_out[0].dtype)
-  lhs_aval, rhs_aval = ctx.avals_in
+    raise NotImplementedError(aval_out.dtype)
+  precision_attr = _parse_dot_precision_attr(
+      ctx, precision, lhs_aval.dtype, rhs_aval.dtype
+  )
+
   # This is really a matrix-vector product. It only looks like matrix-matrix.
   if (
       lhs_dims == (1,)
       and rhs_dims == (1,)
-      and ctx.avals_in[1].shape[0] == 1
-      and len(ctx.avals_in[0].shape) == 2
-      and len(ctx.avals_in[1].shape) == 2
-      and (
-          lhs_aval.dtype != jnp.float32
-          or rhs_aval.dtype != jnp.float32
-      )
+      and rhs_aval.shape[0] == 1
+      and lhs_aval.ndim == 2
+      and rhs_aval.ndim == 2
+      and (lhs_aval.dtype != jnp.float32 or rhs_aval.dtype != jnp.float32)
   ):
-    if ctx.avals_in[0].shape != ctx.avals_in[1].shape:
-      bcast_shape = jnp.broadcast_shapes(
-          ctx.avals_in[0].shape, ctx.avals_out[0].shape
-      )
-      bcast_shape = ir.VectorType.get(
-          ctx.lowering_context.dynamic_shape_replacement_fn(bcast_shape),
-          _dtype_to_ir_type(ctx.avals_out[0].dtype)
-      )
-      if ctx.avals_in[0].shape != bcast_shape:
-        x = vector.broadcast(bcast_shape, x)
-      if ctx.avals_in[1].shape != bcast_shape:
-        y = vector.broadcast(bcast_shape, y)
-    red_dtype = (
-        preferred_element_type if preferred_element_type else lhs_aval.dtype
-    )
+    if lhs_aval.dtype != acc_dtype:
+      if acc_dtype != jnp.float32:
+        raise NotImplementedError(f"Unsupported {preferred_element_type=}")
+      x = arith.extf(ctx.aval_to_ir_type(lhs_aval.update(dtype=acc_dtype)), x)
+    if rhs_aval.dtype != acc_dtype:
+      if acc_dtype != jnp.float32:
+        raise NotImplementedError(f"Unsupported {preferred_element_type=}")
+      y = arith.extf(ctx.aval_to_ir_type(rhs_aval.update(dtype=acc_dtype)), y)
+    if lhs_aval.shape != rhs_aval.shape:
+      y = vector.broadcast(x.type, y)
+
     red_type = ctx.aval_to_ir_type(
-        lhs_aval.update(shape=(lhs_aval.shape[0],), dtype=red_dtype),
+        lhs_aval.update(shape=(lhs_aval.shape[0],), dtype=acc_dtype),
     )
-
-    if lhs_aval.dtype != red_dtype:
-      lhs_type = ctx.aval_to_ir_type(
-          lhs_aval.update(shape=lhs_aval.shape, dtype=red_dtype),
-      )
-      if red_dtype == jnp.float32:
-        x = arith.extf(lhs_type, x)
-      else:
-        raise NotImplementedError(f"Unsupported {preferred_element_type=}")
-
-    if rhs_aval.dtype != red_dtype:
-      rhs_type = ctx.aval_to_ir_type(
-          rhs_aval.update(shape=rhs_aval.shape, dtype=red_dtype),
-      )
-      if red_dtype == jnp.float32:
-        y = arith.extf(rhs_type, y)
-      else:
-        raise NotImplementedError(f"Unsupported {preferred_element_type=}")
-
     acc = arith.constant(
         red_type, ir.DenseElementsAttr.get_splat(red_type, val)
     )
@@ -3296,38 +3332,34 @@ def _dot_general_lowering_rule(
         ir.Attribute.parse("#vector.kind<add>"),
         arith.mulf(x, y),
         acc,
-        [1]
+        [1],
     )
-    return vector.shape_cast(out_type, red)
+    res = vector.shape_cast(acc_type, red)
+    return arith.truncf(out_type, res) if acc_type != out_type else res
 
   tpu_dot_dims = jax_dot_dims_to_tpu_dot_dot_dims(
       dimension_numbers, lhs_aval.shape, rhs_aval.shape
   )
+  # Multi-pass contraction (bf16x3 / fp32 / bf16x9) requires both operands to be
+  # f32 in LowerToLLO; upcasting bf16 -> f32 is exact.
+  if precision_attr is not None:
+    if lhs_aval.dtype == jnp.bfloat16:
+      x = arith.extf(
+          ctx.aval_to_ir_type(lhs_aval.update(dtype=jnp.float32)), x
+      )
+    if rhs_aval.dtype == jnp.bfloat16:
+      y = arith.extf(
+          ctx.aval_to_ir_type(rhs_aval.update(dtype=jnp.float32)), y
+      )
 
-  if precision is not None:
-    if precision[0] != precision[1]:
-      raise NotImplementedError("Per-operand dot precision unsupported")
-    precision = precision[0]
-  if precision is None or precision == lax.Precision.DEFAULT:
-    precision_attr = None  # That's the default in Mosaic.
-  elif precision == lax.Precision.HIGH:
-    precision_attr = ir.Attribute.parse(
-        "#tpu.contract_precision<bf16x3>"
-    )
-  elif precision == lax.Precision.HIGHEST:
-    precision_attr = ir.Attribute.parse(
-        "#tpu.contract_precision<fp32>"
-    )
-  else:
-    raise NotImplementedError(f"Unsupported dot precision: {precision}")
   out_tile = arith.constant(
-      out_type, ir.DenseElementsAttr.get_splat(out_type, val)
+      acc_type, ir.DenseElementsAttr.get_splat(acc_type, val)
   )
   # Contracting second minor is to transpose the lhs. Only try fusing if it's
   # an implicit transpose.
-  implicit_transpose = (ctx.avals_in[0].ndim - 2) in lhs_dims
-  return tpu.matmul(
-      out_type,
+  implicit_transpose = (lhs_aval.ndim - 2) in lhs_dims
+  res = tpu.matmul(
+      acc_type,
       x,
       y,
       out_tile,
@@ -3337,6 +3369,7 @@ def _dot_general_lowering_rule(
       and ctx.lowering_context.fuse_transposed_lhs_in_matmul
       and implicit_transpose,
   )
+  return arith.truncf(out_type, res) if acc_type != out_type else res
 
 
 def jax_conv_dims_to_tpu_conv_dims(dimension_numbers):
@@ -3695,10 +3728,16 @@ def _split_lowering_rule(
   return outs
 
 
-@register_lowering_rule(lax.iota_p)
+@register_lowering_rule(
+    lax.iota_p,
+    kernel_types=(tpu_core.CoreType.TC, tpu_core.CoreType.SC_VECTOR_SUBCORE),
+)
 def _iota_lowering_rule(ctx: LoweringRuleContext, dtype, shape, dimension,
                         sharding):
-  if len(shape) == 1:
+  if (
+      ctx.lowering_context.kernel_type == tpu_core.CoreType.TC
+      and len(shape) == 1
+  ):
     if dimension != 0:
       raise ValueError("Dimension must be 0 for 1D iota.")
     def _1d_iota_helper():
@@ -4053,15 +4092,6 @@ def _top_k_lowering_rule(
     raise NotImplementedError(
         f"Pallas top_k only supports float32 and bfloat16, got {input_dtype}"
     )
-  tpu_gen = tpu_info.get_tpu_info().generation
-  if input_dtype == jnp.float32 and tpu_gen < 4:
-    raise NotImplementedError(
-        "float32 top_k is not supported on TPUv3 or older"
-    )
-  if input_dtype == jnp.bfloat16 and tpu_gen < 6:
-    raise NotImplementedError(
-        "bfloat16 top_k is not supported on TPUv5 or older"
-    )
   if is_stable:
     raise NotImplementedError(
         "is_stable=True is not supported in Pallas top_k. For efficiency, only"
@@ -4088,15 +4118,6 @@ def _approx_top_k_lowering_rule(
     raise NotImplementedError(
         "Pallas approx_top_k only supports float32 and bfloat16, got"
         f" {input_dtype}"
-    )
-  tpu_gen = tpu_info.get_tpu_info().generation
-  if input_dtype == jnp.float32 and tpu_gen < 4:
-    raise NotImplementedError(
-        "float32 approx_top_k is not supported on TPUv3 or older"
-    )
-  if input_dtype == jnp.bfloat16 and tpu_gen < 6:
-    raise NotImplementedError(
-        "bfloat16 approx_top_k is not supported on TPUv5 or older"
     )
   if not is_max_k:
     raise NotImplementedError(
@@ -5211,10 +5232,18 @@ def _custom_fusion_lowering_rule(
   consts, pallas_consts, args = split_list(
       args, [num_consts, pallas_num_consts]
   )
+  c_bs, p_bs, arg_bs = split_list(
+      ctx.block_shapes, [num_consts, pallas_num_consts]
+  )
   if pallas_jaxpr is None:
     pallas_jaxpr = jaxpr
     pallas_consts = consts
-  lowering_context = ctx.lowering_context.replace(block_shapes=ctx.block_shapes)
+    p_bs = c_bs
+  if pallas_jaxpr.constvars:
+    pallas_jaxpr = pe.convert_constvars_jaxpr(pallas_jaxpr)
+  lowering_context = ctx.lowering_context.replace(
+      block_shapes=(*p_bs, *arg_bs)
+  )
   return jaxpr_subcomp(
       lowering_context, pallas_jaxpr, *pallas_consts, *args
   )
@@ -5241,10 +5270,13 @@ def _custom_jvp_call_lowering_rule(
     num_consts: int,
     symbolic_zeros: bool,
 ):
-  del jvp_jaxpr_fun
-  if symbolic_zeros: raise NotImplementedError
-  if num_consts: raise NotImplementedError
-  if call_jaxpr.consts: raise NotImplementedError
+  del jvp_jaxpr_fun, num_consts, symbolic_zeros
+  if call_jaxpr.consts:
+    raise NotImplementedError(
+        "Closed-over constants in custom_jvp are not supported in Mosaic TPU"
+        " lowering. Pass constant arrays as explicit inputs or capture them via"
+        " Refs instead."
+    )
   lowering_context = ctx.lowering_context.replace(block_shapes=ctx.block_shapes)
   return jaxpr_subcomp(lowering_context, call_jaxpr, *args)
 
@@ -5260,7 +5292,13 @@ def _custom_vjp_call_lowering_rule(
     bwd,
     num_consts,
 ):
-  if num_consts: raise NotImplementedError
+  del fwd_jaxpr_thunk, out_trees, symbolic_zeros, bwd, num_consts
+  if call_jaxpr.consts:
+    raise NotImplementedError(
+        "Closed-over constants in custom_vjp are not supported in Mosaic TPU"
+        " lowering. Pass constant arrays as explicit inputs or capture them via"
+        " Refs instead."
+    )
   lowering_context = ctx.lowering_context.replace(block_shapes=ctx.block_shapes)
   return jaxpr_subcomp(lowering_context, call_jaxpr, *args)
 
@@ -5342,6 +5380,38 @@ def _slice_lowering_rule(
   return vector.extract_strided_slice(
       out_type, x, start_indices, sizes, strides
   )
+
+
+@register_lowering_rule(lax.dynamic_slice_p)
+def _dynamic_slice_lowering_rule(
+    ctx: LoweringRuleContext, x, *start_indices, slice_sizes
+):
+  x_aval, *start_avals = ctx.avals_in
+  if (
+      x_aval.dtype == jnp.bool_ or
+      dtypes.itemsize_bits(x_aval.dtype) not in (4, 8, 16, 32)
+  ):
+    raise NotImplementedError(
+        f"dynamic_slice does not support {x_aval.dtype} operands"
+    )
+  if start_avals and start_avals[0].dtype not in (jnp.int32, jnp.uint32):
+    raise NotImplementedError(
+        "dynamic_slice only supports int32 and uint32 start_indices, got"
+        f" {start_avals[0].dtype}"
+    )
+
+  def _dynamic_slice(x, *starts):
+    for axis, (s, d, size) in enumerate(zip(starts, x.shape, slice_sizes)):
+      if size != d:
+        s = lax.clamp(s.dtype.type(0), s, s.dtype.type(d - size))
+        if x.ndim == 1:
+          x = tpu_primitives.roll(x[None], d - s, 1)[0]
+        else:
+          x = tpu_primitives.roll(x, d - s, axis)
+        x = lax.slice_in_dim(x, 0, size, axis=axis)
+    return x
+
+  return lower_fun(_dynamic_slice)(ctx, x, *start_indices)
 
 
 @register_lowering_rule(
@@ -5581,21 +5651,38 @@ def _alloc_value(
     aval: jax_core.AbstractValue | ShapedAbstractValue, *, ctx: LoweringRuleContext
 ) -> ir.Value | AccRef:
   if isinstance(aval, state.AbstractRef):
-    if isinstance(aval.memory_space, tpu_core.AccMemorySpace):
-      return ctx.lowering_context.alloc_accumulator(aval)
-    elif jnp.issubdtype(aval.dtype, pallas_core.semaphore_dtype):
-      assert aval.memory_space == SEMAPHORE
+    kernel_type = ctx.lowering_context.kernel_type
+    memory_space = tpu_core.memory_space_to_tpu_memory_space(
+        aval.memory_space, kernel_type
+    )
+    if isinstance(memory_space, pallas_core.CoreMemorySpace):
+      raise ValueError(
+          f"Cannot allocate a Ref in {aval.memory_space!r} on {kernel_type!r}."
+      )
+    if isinstance(memory_space, tpu_core.AccMemorySpace):
+      if kernel_type != tpu_core.CoreType.TC:
+        raise ValueError(
+            f"Cannot allocate accumulator memory space on {kernel_type!r}."
+        )
+      return ctx.lowering_context.alloc_accumulator(
+          aval.update(memory_space=memory_space)
+      )
+    if jnp.issubdtype(aval.dtype, pallas_core.semaphore_dtype):
+      if memory_space != SEMAPHORE:
+        raise ValueError(
+            f"Cannot allocate a semaphore in {memory_space!r};"
+            " expected SEMAPHORE."
+        )
       memref_type = ctx.aval_to_ir_type(aval, memory_space=SEMAPHORE)
       return tpu.sem_alloc(memref_type)
-    else:
-      memref_type = ctx.aval_to_ir_type(
-          aval, is_kernel_boundary=True, memory_space=aval.memory_space
-      )
-      assert isinstance(memref_type, ir.MemRefType)
-      res = memref.alloca(memref_type, [], [])
-      if pallas_core.poison_buffers_enabled():
-        _poison_memref(res)
-      return res
+    memref_type = ctx.aval_to_ir_type(
+        aval, is_kernel_boundary=True, memory_space=memory_space
+    )
+    assert isinstance(memref_type, ir.MemRefType)
+    res = memref.alloca(memref_type, [], [])
+    if pallas_core.poison_buffers_enabled():
+      _poison_memref(res)
+    return res
   elif isinstance(aval, tpu_core.AbstractSemaphore):
     memref_type = ctx.aval_to_ir_type(aval, memory_space=SEMAPHORE)
     return tpu.sem_alloc(memref_type)
@@ -5749,6 +5836,18 @@ def _device_id_to_logical(
     return lower_fun(jax_fn, in_avals=(device_id_aval,))(ctx, device_id)
 
 
+def _resolve_dest_mesh(
+    sem_aval: state.AbstractRef | state.TransformedRef | None,
+    kernel_type: tpu_core.CoreType,
+) -> tuple[pallas_core.Mesh | None, tpu_core.CoreType]:
+  if sem_aval is not None and isinstance(
+      sem_aval.memory_space, pallas_core.CoreMemorySpace
+  ):
+    mesh = sem_aval.memory_space.mesh
+    return mesh, mesh.core_type
+  return None, kernel_type
+
+
 @register_lowering_rule(
     primitives.semaphore_read_p, kernel_types=[*tpu_core.CoreType]
 )
@@ -5769,13 +5868,20 @@ def _semaphore_read_lowering_rule(
           pallas_core.SEMAPHORE_INTERPRET_DTYPE,
       },
   )
+  kernel_type = ctx.lowering_context.kernel_type
+  _, sem_core_type = _resolve_dest_mesh(sem_aval, kernel_type)
+  if sem_core_type != kernel_type:
+    raise ValueError(
+        f"Cannot read semaphore in {sem_aval.memory_space!r} from"
+        f" {kernel_type!r}."
+    )
   sem, transforms = tree_util.tree_unflatten(args_tree, args)
   sem, _ = _transform_ref(
       sem,
       sem_aval,
       sem_aval.shape,
       transforms,
-      kernel_type=ctx.lowering_context.kernel_type,
+      kernel_type=kernel_type,
   )
   return tpu.sem_read(sem)
 
@@ -5799,12 +5905,7 @@ def _semaphore_signal_lowering_rule(
   sem, _ = _transform_ref(
       sem, sem_aval, sem_aval.shape, transforms, kernel_type=kernel_type
   )
-  if isinstance(sem_aval.memory_space, pallas_core.CoreMemorySpace):
-    dest_mesh = sem_aval.memory_space.mesh
-    dest_kernel_type = dest_mesh.core_type
-  else:
-    dest_mesh = None
-    dest_kernel_type = kernel_type
+  dest_mesh, dest_kernel_type = _resolve_dest_mesh(sem_aval, kernel_type)
   subcore_index = None
   if device_id is not None or dest_kernel_type != kernel_type:
     # TODO(rdyro): Unify the `core_index` argument to use core meshes instead.
@@ -5837,12 +5938,19 @@ def _semaphore_wait_lowering_rule(
   sem, transforms, value = tree_util.tree_unflatten(args_tree, args)
   if not decrement:
     raise NotImplementedError("Non-decrementing wait is not supported.")
+  kernel_type = ctx.lowering_context.kernel_type
+  _, sem_core_type = _resolve_dest_mesh(sem_aval, kernel_type)
+  if sem_core_type != kernel_type:
+    raise ValueError(
+        f"Cannot wait on semaphore in {sem_aval.memory_space!r} from"
+        f" {kernel_type!r}."
+    )
   sem, _ = _transform_ref(
       sem,
       sem_aval,
       sem_aval.shape,
       transforms,
-      kernel_type=ctx.lowering_context.kernel_type,
+      kernel_type=kernel_type,
   )
   tpu.sem_wait(sem, value)
   return []
@@ -5870,12 +5978,7 @@ def _dma_start_lowering_rule(
   )
   block_shapes = _dma_unflatten(tree, ctx.block_shapes)
   kernel_type = ctx.lowering_context.kernel_type
-  if isinstance(sem_aval.memory_space, pallas_core.CoreMemorySpace):
-    dest_mesh = sem_aval.memory_space.mesh
-    dest_kernel_type = dest_mesh.core_type
-  else:
-    dest_mesh = None
-    dest_kernel_type = kernel_type
+  dest_mesh, dest_kernel_type = _resolve_dest_mesh(sem_aval, kernel_type)
   if (device_id is None and dest_kernel_type == kernel_type
       and src_sem is not None):
     raise NotImplementedError(
@@ -5918,13 +6021,6 @@ def _dma_wait_lowering_rule(ctx: LoweringRuleContext, *args, tree,
                             _unsafe_no_write_effect: bool = False):
   del _unsafe_no_write_effect
   src, dst, sem, src_sem, device_id = _dma_unflatten(tree, args)
-  if is_wait_send and device_id is None:
-    raise NotImplementedError(
-        "`wait_read` on a local copy without device_id is not implemented on"
-        " TensorCore."
-    )
-  if sem is None:
-    raise NotImplementedError("DMA semaphore cannot be None on TensorCore.")
   src_aval, dst_aval, sem_aval, src_sem_aval, device_id_aval = _dma_unflatten(
       tree, ctx.avals_in
   )
@@ -5937,13 +6033,24 @@ def _dma_wait_lowering_rule(ctx: LoweringRuleContext, *args, tree,
     sem, src_sem, sem_aval, src_sem_aval = src_sem, sem, src_sem_aval, sem_aval
     block_shapes = [block_shapes[i] for i in (1, 0, 3, 2, 4)]
 
+  if sem is None:
+    raise NotImplementedError("DMA semaphore cannot be None on TensorCore.")
+  kernel_type = ctx.lowering_context.kernel_type
+  dest_mesh, dest_kernel_type = _resolve_dest_mesh(sem_aval, kernel_type)
+  if is_wait_send:
+    if device_id is None and dest_kernel_type == kernel_type:
+      raise NotImplementedError(
+          "`wait_read` on a local copy without device_id is not implemented on"
+          " TensorCore."
+      )
+    if src_sem is None:
+      raise NotImplementedError(
+          "Source semaphore (`src_sem`) cannot be None on TensorCore for"
+          " `wait_read`/`wait_send`."
+      )
   core_id = None
   subcore_id = None
-  if device_id is not None:
-    if isinstance(sem_aval.memory_space, pallas_core.CoreMemorySpace):
-      dest_mesh = sem_aval.memory_space.mesh
-    else:
-      dest_mesh = None
+  if device_id is not None or dest_kernel_type != kernel_type:
     device_id, core_id, subcore_id = _device_id_to_logical(
         ctx, device_id, device_id_type, device_id_aval, dest_mesh=dest_mesh
     )
@@ -5961,12 +6068,13 @@ def _dma_wait_lowering_rule(ctx: LoweringRuleContext, *args, tree,
     )
     return []
 
+  # source_semaphore is on the sending core and unused when wait_target=True.
   return lower_with_transformed_refs(
       _dma_wait,
-      [src, dst, sem, src_sem],
-      [src_aval, dst_aval, sem_aval, src_sem_aval],
+      [src, dst, sem, src_sem if is_wait_send else None],
+      [src_aval, dst_aval, sem_aval, src_sem_aval if is_wait_send else None],
       block_shapes[:4],
-      kernel_type=ctx.lowering_context.kernel_type,
+      kernel_type=kernel_type,
   )
 
 
@@ -6314,8 +6422,11 @@ def random_seed_lowering(ctx: LoweringRuleContext, seeds, *, impl):
 
 @register_lowering_rule(prng.random_bits_p)
 def random_bits_lowering(ctx: LoweringRuleContext, keys, *, bit_width, shape,
-                         num_streams, out_sharding):
+                         num_streams, out_sharding, order=None):
   del out_sharding
+  if order is not None:
+    raise NotImplementedError(
+        "random_bits with order= is not supported in Pallas.")
   assert bit_width == 32, "Only 32-bit PRNG supported."
   aval, = ctx.avals_in
   assert isinstance(aval.dtype, prng.KeyTy)

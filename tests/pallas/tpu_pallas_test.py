@@ -45,7 +45,7 @@ from jax._src.lib.mlir import ir
 from jax._src.pallas import pallas_test_util as ptu
 from jax._src.pallas.mosaic import error_handling
 from jax._src.pallas.mosaic import lowering as mosaic_lowering
-from jax._src.pallas.mosaic import pallas_call_registration
+from jax._src.pallas.mosaic import primitives as mosaic_primitives
 from jax._src.pallas.mosaic import tpu_info
 from jax._src.state import discharge as state_discharge
 from jax._src.state import utils as state_utils
@@ -3752,6 +3752,42 @@ class PallasCallPoisonTest(ptu.PallasTPUTest):
     np.testing.assert_array_equal(y_p, f(x) * 2)
     np.testing.assert_array_equal(dx, dy * 2)
 
+  def test_custom_jvp_symbolic_zeros(self):
+    @jax.custom_jvp
+    def f(x):
+      return jnp.tanh(x)
+
+    def f_jvp(primals, tangents):
+      (x,), (dx,) = primals, tangents
+      return jnp.tanh(x), dx * 2
+
+    f.defjvp(f_jvp, symbolic_zeros=True)
+
+    def kernel(x_ref, dx_ref, y_ref, dy_ref, c_ref):
+      @jax.custom_vjp
+      def g(v):
+        return v + x_ref[...]
+
+      g.defvjp(lambda v: (g(v), None), lambda _, ct: (ct,))
+
+      y_ref[...] = f(x_ref[...])
+      _, dy_ref[...] = jax.jvp(f, (x_ref[...],), (dx_ref[...],))
+      c_ref[...] = g(dx_ref[...])
+
+    x = jax.random.normal(jax.random.key(0), (8, 128), dtype=jnp.float32)
+    dx = jax.random.normal(jax.random.key(1), (8, 128), dtype=jnp.float32)
+    y, dy, c = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((8, 128), jnp.float32),
+            jax.ShapeDtypeStruct((8, 128), jnp.float32),
+            jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        ),
+    )(x, dx)
+    np.testing.assert_array_equal(y, f(x))
+    np.testing.assert_array_equal(dy, dx * 2)
+    np.testing.assert_array_equal(c, dx + x)
+
   @parameterized.parameters([
       jnp.int4,
       jnp.int8,
@@ -3963,6 +3999,7 @@ class PallasScalarIOpsTest(ptu.PallasTPUTest):
     ]
 
     @parameterized.parameters(_DEFAULT_INT_TYPES)
+    @functools.wraps(func)
     def wrapper(*args, **kwargs):
       return func(*args, **kwargs)
 
@@ -4801,7 +4838,6 @@ class MiscellaneousTest(ptu.PallasTPUTest):
         out, np.broadcast_to(np.expand_dims(x, 2), (1, 256, 8, 128))
     )
 
-  @only_passes_in_interpret()
   def test_lane_dynamic_slice(self):
     """b/346849973"""
     x = np.arange(128, dtype=jnp.float32)
@@ -5018,6 +5054,45 @@ class MiscellaneousTest(ptu.PallasTPUTest):
     ]
     expected = np.concatenate(rolled_splits, axis=0)
     np.testing.assert_array_equal(out, expected)
+
+  @parameterized.parameters(
+      dict(shape=(200,), slice_sizes=(64,), starts=(3,)),
+      dict(shape=(200,), slice_sizes=(64,), starts=(np.uint32(0xFFFFFFFF),)),
+      dict(shape=(15, 128), slice_sizes=(3, 128), starts=(3, 0)),
+      dict(shape=(8, 200), slice_sizes=(8, 64), starts=(0, 3)),
+      dict(shape=(8, 200), slice_sizes=(8, 1), starts=(0, 199)),
+      *(
+          dict(
+              shape=(4, 12, 200),
+              slice_sizes=(2, 4, 64),
+              starts=(1, -100, 1000),
+              dtype=dtype,
+          )
+          for dtype in (jnp.float32, jnp.bfloat16, jnp.int8, jnp.int4)
+      ),
+  )
+  def test_dynamic_slice(self, shape, slice_sizes, starts, dtype=jnp.float32):
+    if (
+        dtype == jnp.int4
+        and not self.INTERPRET
+        and not jtu.is_device_tpu_at_least(4)
+    ):
+      self.skipTest('Requires TPU v4+.')
+    x = jnp.arange(math.prod(shape), dtype=dtype).reshape(shape)
+    starts = jnp.array(starts)
+
+    def kernel(starts_ref, x_ref, out_ref):
+      idx = tuple(pl.ds(starts_ref[i], s) for i, s in enumerate(slice_sizes))
+      out_ref[...] = x_ref[...][idx]
+
+    out = self.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(slice_sizes, dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=1),
+    )(starts, x)
+    np.testing.assert_array_equal(
+        out, lax.dynamic_slice(x, starts, slice_sizes)
+    )
 
   def _test_strided_load(self, shape, slice_sizes, strides, dtype, starts=None):
     if starts is None:
@@ -7383,7 +7458,7 @@ class BarrierSemaphoreTagTest(jtu.JaxTestCase):
     # Two kernels sharing the 12 inner jit jaxprs.
     jaxpr1 = jax.make_jaxpr(lambda x: f(x) + 1)(x).jaxpr
     jaxpr2 = jax.make_jaxpr(lambda x: f(x) * 2)(x).jaxpr
-    extract = pallas_call_registration._extract_single_barrier_semaphore_tag
+    extract = mosaic_primitives._extract_single_barrier_semaphore_tag
     jax.clear_caches()
     with mock.patch.object(
         jax_core, 'subjaxprs', wraps=jax_core.subjaxprs
@@ -7395,6 +7470,21 @@ class BarrierSemaphoreTagTest(jtu.JaxTestCase):
       jax.clear_caches()
       self.assertEqual(extract(jaxpr2), 'tag')
       self.assertEqual(subjaxprs.call_count, 27)
+
+  def test_extract_tag_ignores_untagged_barrier_semaphore(self):
+    def f(x):
+      pltpu.get_barrier_semaphore()
+      pltpu.get_barrier_semaphore('tag')
+      return x
+
+    x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    jaxpr = jax.make_jaxpr(f)(x).jaxpr
+    self.assertEqual(
+        mosaic_primitives._barrier_semaphore_tags(jaxpr), frozenset({'tag'})
+    )
+    self.assertEqual(
+        mosaic_primitives._extract_single_barrier_semaphore_tag(jaxpr), 'tag'
+    )
 
 
 @jtu.with_config(jax_pallas_auto_assign_collective_ids='yes')

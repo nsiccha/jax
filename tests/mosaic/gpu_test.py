@@ -2248,6 +2248,47 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         out_jax_dtype=jnp.float32,
     )
 
+  @parameterized.product(
+      in_jax_dtype=(jnp.float16, jnp.float8_e4m3fn),
+      k_instrs=(1, 3, 5),
+      lhs_swizzle=(64, 128),
+      rhs_swizzle=(64, 128),
+  )
+  def test_mma_k_not_multiple_of_swizzle(
+      self, in_jax_dtype, k_instrs, lhs_swizzle, rhs_swizzle
+  ):
+    # K only needs to be a multiple of the instruction K. This is only
+    # observable with M- and N-fastest operands: K-fastest operands are tiled by
+    # the swizzle along K, so their K is always a multiple of the swizzle.
+    # On sm_107f, FP8 MMAs mix K=64 and K=32 steps (see `tcgen05.mma`).
+    self._basic_mma_test(
+        m=128,
+        n=256,
+        k_steps=None,
+        k=k_instrs * 32 // jnp.dtype(in_jax_dtype).itemsize,
+        swizzle=None,
+        lhs_swizzle=lhs_swizzle,
+        rhs_swizzle=rhs_swizzle,
+        lhs_transpose=True,  # M-fastest.
+        rhs_transpose=False,  # N-fastest.
+        in_jax_dtype=in_jax_dtype,
+        out_jax_dtype=jnp.float32,
+    )
+
+  def test_mma_k_not_multiple_of_instr_k(self):
+    with self.assertRaisesRegex(ValueError, "K must be a multiple of 16"):
+      self._basic_mma_test(
+          m=128,
+          n=128,
+          k_steps=None,
+          k=24,
+          swizzle=128,
+          lhs_transpose=True,  # M-fastest.
+          rhs_transpose=False,  # N-fastest.
+          in_jax_dtype=jnp.float16,
+          out_jax_dtype=jnp.float32,
+      )
+
   def _basic_mma_test(
       self,
       m,
@@ -2262,6 +2303,7 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       lhs_transpose_tiles=False,
       lhs_swizzle=None,
       rhs_swizzle=None,
+      k=None,
   ):
     if lhs_swizzle is None:
       lhs_swizzle = swizzle
@@ -2275,7 +2317,10 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
 
     in_mlir_dtype = utils.dtype_to_ir_type(in_jax_dtype)
     swizzle_elems = swizzle // bytewidth(in_mlir_dtype)
-    k = swizzle_elems * k_steps
+    # K is either given explicitly or as a number of swizzle-sized steps.
+    assert (k is None) != (k_steps is None)
+    if k is None:
+      k = swizzle_elems * k_steps
     lhs_tiling = (8, lhs_swizzle // bytewidth(in_mlir_dtype))
     rhs_tiling = (8, rhs_swizzle // bytewidth(in_mlir_dtype))
 
@@ -6197,6 +6242,118 @@ class FragmentedArrayTest(TestCase, jtu.CudaArchSpecificTest):
 
     y = mgpu.as_gpu_kernel(kernel, (1, 1, 1), (128, 1, 1), x, x, ())(x)
     np.testing.assert_array_equal(y.astype(np.float32), 1 / x.astype(jnp.float32))
+
+  @parameterized.product(
+      operand_dtypes=[
+          (jnp.float4_e2m1fn, jnp.float8_e4m3fn),
+          (jnp.float4_e2m1fn, jnp.float8_e5m2),
+          (jnp.float4_e2m1fn, jnp.float8_e8m0fnu),
+          (jnp.float8_e4m3fn, jnp.float4_e2m1fn),
+          (jnp.float8_e5m2, jnp.float4_e2m1fn),
+          (jnp.float8_e8m0fnu, jnp.float4_e2m1fn),
+          (jnp.float8_e4m3fn, jnp.float8_e5m2),
+      ],
+      out_dtype=[jnp.float8_e4m3fn, jnp.float8_e5m2],
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_qmul4(self, operand_dtypes, out_dtype):
+    a_dtype, b_dtype = operand_dtypes
+    vec_size = 8
+    shape = (128 * vec_size,)
+    out_mlir_dtype = utils.dtype_to_ir_type(out_dtype)
+
+    def kernel(ctx, a_ref, b_ref, o_ref, _):
+      del ctx
+      a = fa.FragmentedArray.load_strided(a_ref, vec_size=vec_size)
+      b = fa.FragmentedArray.load_strided(b_ref, vec_size=vec_size)
+      out = fa.mul(a, b, out_dtype=out_mlir_dtype)
+      out.store_untiled(o_ref, optimized=False)
+
+    a_ty = jax.ShapeDtypeStruct(shape, a_dtype)
+    b_ty = jax.ShapeDtypeStruct(shape, b_dtype)
+    out_ty = jax.ShapeDtypeStruct(shape, out_dtype)
+
+    if not any(map(jtu.is_cuda_compute_capability_equal, ("10.0", "10.3"))):
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          "Packed FP8 ALU instructions are only supported on sm_100a and"
+          " sm_103a",
+      ):
+        mgpu.as_gpu_kernel(
+            kernel, (1, 1, 1), (128, 1, 1), (a_ty, b_ty), out_ty, ()
+        )
+      return
+    assert mosaic_gpu_lib is not None
+    if mosaic_gpu_lib._mosaic_gpu_ext._get_ptxas_isa_version() < 94:
+      self.skipTest("Packed low-precision ALU instructions require PTX ISA 9.4+")
+
+    f = mgpu.as_gpu_kernel(
+        kernel, (1, 1, 1), (128, 1, 1), (a_ty, b_ty), out_ty, ()
+    )
+    lo_a = 0.5 if a_dtype == jnp.float8_e8m0fnu else -6.0
+    lo_b = 0.5 if b_dtype == jnp.float8_e8m0fnu else -6.0
+    a = jnp.asarray(self.prng.uniform(lo_a, 6.0, shape), dtype=a_dtype)
+    b = jnp.asarray(self.prng.uniform(lo_b, 6.0, shape), dtype=b_dtype)
+    # Force an overflow case to verify non-saturating overflow behavior.
+    a = a.at[0].set(jnp.finfo(a_dtype).max)
+    b = b.at[0].set(jnp.finfo(b_dtype).max)
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      out = jax.block_until_ready(f(a, b))
+
+    ptx_names = {
+        jnp.float4_e2m1fn: "e2m1x4",
+        jnp.float8_e4m3fn: "e4m3x4",
+        jnp.float8_e5m2: "e5m2x4",
+        jnp.float8_e8m0fnu: "ue8m0x4",
+    }
+    expected_instr = (
+        f"mul.{ptx_names[out_dtype]}."
+        f"{ptx_names[a_dtype]}.{ptx_names[b_dtype]}"
+    )
+    self.assertEqual(ptx().count(expected_instr), vec_size // 4)
+
+    expected = (a.astype(jnp.float32) * b.astype(jnp.float32)).astype(out_dtype)
+    np.testing.assert_array_equal(
+        out.astype(jnp.float32), expected.astype(jnp.float32)
+    )
+
+  def test_mul_unsupported_out_dtype(self):
+    shape = (128 * 4,)
+    ty = jax.ShapeDtypeStruct(shape, jnp.float16)
+    out_ty = jax.ShapeDtypeStruct(shape, jnp.float32)
+
+    def kernel(ctx, a_ref, b_ref, o_ref, _):
+      del ctx
+      a = fa.FragmentedArray.load_strided(a_ref, vec_size=4)
+      b = fa.FragmentedArray.load_strided(b_ref, vec_size=4)
+      fa.mul(a, b, out_dtype=ir.F32Type.get()).store_untiled(
+          o_ref, optimized=False
+      )
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "Mixed-dtype mul is not supported"
+    ):
+      mgpu.as_gpu_kernel(
+          kernel, (1, 1, 1), (128, 1, 1), (ty, ty), out_ty, ()
+      )
+
+  def test_mul_mismatched_dtypes_without_out_dtype(self):
+    shape = (128 * 4,)
+    a_ty = jax.ShapeDtypeStruct(shape, jnp.float8_e4m3fn)
+    b_ty = jax.ShapeDtypeStruct(shape, jnp.float8_e5m2)
+
+    def kernel(ctx, a_ref, b_ref, o_ref, _):
+      del ctx
+      a = fa.FragmentedArray.load_strided(a_ref, vec_size=4)
+      b = fa.FragmentedArray.load_strided(b_ref, vec_size=4)
+      fa.mul(a, b).store_untiled(o_ref, optimized=False)
+
+    with self.assertRaisesRegex(
+        ValueError, "Operand dtypes must match when out_dtype is None"
+    ):
+      mgpu.as_gpu_kernel(
+          kernel, (1, 1, 1), (128, 1, 1), (a_ty, b_ty), a_ty, ()
+      )
 
   def test_untiled_dim_indexing(self):
     shape = (2, 3, 64, 8)
