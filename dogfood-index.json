@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/jax",
     "ref": "dogfood",
-    "sha": "68a642f18ebda1c8808eb18dcb3a751d87aae37e"
+    "sha": "7a42c39f6cc9ae5c2652988054a760a694c57389"
   },
   "upstream": {
     "repo": "jax-ml/jax",
     "ref": "main",
-    "sha": "eca068db4db3f731e81d7fe2c4b800c050333a67"
+    "sha": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca"
   },
-  "prepared_at": "2026-12-05T05:34:33+00:00",
+  "prepared_at": "2026-12-14T03:03:15+00:00",
   "problems": [
     {
       "id": "custom-vjp-input-residual",
@@ -50,10 +50,10 @@
       "requires": [
         {
           "name": "JAX CPU runtime",
-          "repo": "jax-ml/jax",
-          "sha": "4ced1e1f63bacb676693920add51ec9e15c40b12",
-          "build": "jaxlib 0.12.1",
-          "why": "Compatible CPU binary used to validate these upstream-main and dogfood source revisions."
+          "repo": "nsiccha/jax",
+          "sha": "d8e9d3cf8420675b93debd4d425b1028c0f96b7f",
+          "build": "jaxlib 0.12.1+nsiccha.zeta1",
+          "why": "The CPU validation uses this release binary with the upstream and merged Python sources."
         }
       ],
       "validation": [
@@ -152,6 +152,22 @@
           ],
           "result": "passed",
           "detail": "The same 7 cases passed at 68a642f18ebda1c8808eb18dcb3a751d87aae37e. The complete checkify suite passed all 143 cases. The standalone example produced -0.9899925."
+        },
+        {
+          "base": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "7 of 7 regression cases failed on upstream 1508cef5350df5182e41a5ad3ae3fd6873ac35ca with jaxlib 0.12.1+nsiccha.zeta1 on CPU. The standalone example produced 1.0."
+        },
+        {
+          "base": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 7 cases passed at 7a42c39f6cc9ae5c2652988054a760a694c57389. The complete checkify suite passed all 143 cases. The standalone example produced -0.9899925."
         }
       ],
       "draft": {
@@ -185,10 +201,10 @@
       "requires": [
         {
           "name": "JAX CPU runtime",
-          "repo": "jax-ml/jax",
-          "sha": "4ced1e1f63bacb676693920add51ec9e15c40b12",
-          "build": "jaxlib 0.12.1",
-          "why": "Compatible CPU binary used to validate these upstream-main and dogfood source revisions."
+          "repo": "nsiccha/jax",
+          "sha": "d8e9d3cf8420675b93debd4d425b1028c0f96b7f",
+          "build": "jaxlib 0.12.1+nsiccha.zeta1",
+          "why": "The CPU validation uses this release binary with the upstream and merged Python sources."
         }
       ],
       "validation": [
@@ -275,6 +291,22 @@
           ],
           "result": "passed",
           "detail": "The same 1 case passed at 68a642f18ebda1c8808eb18dcb3a751d87aae37e. The complete checkify suite passed all 143 cases. The standalone example produced -inf."
+        },
+        {
+          "base": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "1 of 1 regression case failed on upstream 1508cef5350df5182e41a5ad3ae3fd6873ac35ca with jaxlib 0.12.1+nsiccha.zeta1 on CPU. The standalone example produced AttributeError: 'Error' object has no attribute 'has_error'."
+        },
+        {
+          "base": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 1 case passed at 7a42c39f6cc9ae5c2652988054a760a694c57389. The complete checkify suite passed all 143 cases. The standalone example produced -inf."
         }
       ],
       "draft": {
@@ -313,10 +345,10 @@
       "requires": [
         {
           "name": "JAX CPU runtime",
-          "repo": "jax-ml/jax",
-          "sha": "4ced1e1f63bacb676693920add51ec9e15c40b12",
-          "build": "jaxlib 0.12.1",
-          "why": "Compatible CPU binary used to validate these upstream-main and dogfood source revisions."
+          "repo": "nsiccha/jax",
+          "sha": "d8e9d3cf8420675b93debd4d425b1028c0f96b7f",
+          "build": "jaxlib 0.12.1+nsiccha.zeta1",
+          "why": "The CPU validation uses this release binary with the upstream and merged Python sources."
         }
       ],
       "validation": [
@@ -403,6 +435,22 @@
           ],
           "result": "passed",
           "detail": "The same 1 case passed at 68a642f18ebda1c8808eb18dcb3a751d87aae37e. The complete checkify suite passed all 143 cases. The standalone example produced too large (`check` failed)."
+        },
+        {
+          "base": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "1 of 1 regression case failed on upstream 1508cef5350df5182e41a5ad3ae3fd6873ac35ca with jaxlib 0.12.1+nsiccha.zeta1 on CPU. The standalone example produced None."
+        },
+        {
+          "base": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 1 case passed at 7a42c39f6cc9ae5c2652988054a760a694c57389. The complete checkify suite passed all 143 cases. The standalone example produced too large (`check` failed)."
         }
       ],
       "draft": {
@@ -444,10 +492,10 @@
       "requires": [
         {
           "name": "JAX CPU runtime",
-          "repo": "jax-ml/jax",
-          "sha": "4ced1e1f63bacb676693920add51ec9e15c40b12",
-          "build": "jaxlib 0.12.1",
-          "why": "Compatible CPU binary used to validate these upstream-main and dogfood source revisions."
+          "repo": "nsiccha/jax",
+          "sha": "d8e9d3cf8420675b93debd4d425b1028c0f96b7f",
+          "build": "jaxlib 0.12.1+nsiccha.zeta1",
+          "why": "The CPU validation uses this release binary with the upstream and merged Python sources."
         }
       ],
       "validation": [
@@ -536,6 +584,22 @@
           ],
           "result": "passed",
           "detail": "The same 2 cases passed at 68a642f18ebda1c8808eb18dcb3a751d87aae37e. The complete checkify suite passed all 143 cases. The standalone example produced -0.9899925."
+        },
+        {
+          "base": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "2 of 2 regression cases failed on upstream 1508cef5350df5182e41a5ad3ae3fd6873ac35ca with jaxlib 0.12.1+nsiccha.zeta1 on CPU. The standalone example produced ValueError: foreach() argument 2 is shorter than argument 1."
+        },
+        {
+          "base": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 2 cases passed at 7a42c39f6cc9ae5c2652988054a760a694c57389. The complete checkify suite passed all 143 cases. The standalone example produced -0.9899925."
         }
       ],
       "draft": {
@@ -617,6 +681,152 @@
             "tests/lax_scipy_special_functions_test.py"
           ],
           "detail": "Not built this week: the fix is in jaxlib's native StableHLO, and this sweep tests the merged Python sources with the stock jaxlib 0.12.1. At 68a642f18ebd the patch still applies: XLA's pinned StableHLO has no fix, and openxla/stablehlo#3051 is open."
+        },
+        {
+          "base": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca",
+          "tests": [
+            "SciPy comparison of zeta, polygamma and grad(digamma)"
+          ],
+          "result": "passed",
+          "detail": "42 scalar comparisons including negative nonintegral arguments passed on cpu with jaxlib 0.12.1+nsiccha.zeta1 and the Python sources at 7a42c39f6cc9ae5c2652988054a760a694c57389."
+        },
+        {
+          "base": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca",
+          "tests": [
+            "Build jaxlib from the current XLA and StableHLO pins"
+          ],
+          "result": "not-run",
+          "detail": "Both local patches applied to XLA 62a97291 and StableHLO 93739fef. The numerical checks used the installed release binary. This sweep did not rebuild the native JAX runtime."
+        }
+      ]
+    },
+    {
+      "id": "small-expm-capture",
+      "role": "fix",
+      "title": "Small matrix exponentials lower to control flow and custom calls",
+      "summary": "Lower jax.jit(jax.scipy.linalg.expm) and the gradient of its sum on a 3 by 3 floating matrix. The general solve and repeated squaring introduce control flow and custom calls that prevent capture by consumers requiring straight-line StableHLO. For sizes one through four, selecting the existing Padé approximants, using a small pivoted solve and unrolling the squarings preserves the triangular derivative and the zero gradient for rejected inputs.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/jax-ml/jax/issues/17756",
+          "relation": "related"
+        }
+      ],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "227302ec8049848d49457dfb3a5c46b0bfdec762",
+            "title": "Make small matrix exponentials capturable without control flow",
+            "original": [
+              "227302ec8049848d49457dfb3a5c46b0bfdec762"
+            ]
+          }
+        ],
+        "why_together": "The implementation and its tests are carried together from release commit 5728fa5998fb6934ef6659cf79c8e1b362aac48e."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "JAX CPU runtime",
+          "repo": "nsiccha/jax",
+          "sha": "d8e9d3cf8420675b93debd4d425b1028c0f96b7f",
+          "build": "jaxlib 0.12.1+nsiccha.zeta1",
+          "why": "The CPU validation uses this release binary with the upstream and merged Python sources."
+        }
+      ],
+      "draft": {
+        "title": "Small matrix exponentials lower to control flow and custom calls",
+        "body": "Lower jax.jit(jax.scipy.linalg.expm) and the gradient of its sum on a 3 by 3 floating matrix. The general solve and repeated squaring introduce control flow and custom calls that prevent capture by consumers requiring straight-line StableHLO. For sizes one through four, selecting the existing Padé approximants, using a small pivoted solve and unrolling the squarings preserves the triangular derivative and the zero gradient for rejected inputs.\n\nSee [testExpmSmallMatrixHasNoControlFlow](https://github.com/nsiccha/jax/blob/227302ec8049848d49457dfb3a5c46b0bfdec762/tests/linalg_test.py) for a regression case.",
+        "prepared_at": "2026-12-13T21:18:48+00:00"
+      },
+      "validation": [
+        {
+          "base": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca",
+          "tests": [
+            "tests/linalg_test.py"
+          ],
+          "result": "passed",
+          "detail": "49 passed and 0 skipped on cpu with jaxlib 0.12.1+nsiccha.zeta1 and the Python sources at 7a42c39f6cc9ae5c2652988054a760a694c57389. JAX_ENABLE_X64=0."
+        },
+        {
+          "base": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca",
+          "tests": [
+            "tests/linalg_test.py"
+          ],
+          "result": "passed",
+          "detail": "53 passed and 0 skipped on cpu with jaxlib 0.12.1+nsiccha.zeta1 and the Python sources at 7a42c39f6cc9ae5c2652988054a760a694c57389. JAX_ENABLE_X64=1."
+        },
+        {
+          "base": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca",
+          "tests": [
+            "tests/linalg_test.py"
+          ],
+          "result": "passed",
+          "detail": "19 passed and 0 skipped on NVIDIA GeForce RTX 5060 Ti with jaxlib 0.12.1+nsiccha.zeta1 and the Python sources at 7a42c39f6cc9ae5c2652988054a760a694c57389. JAX_ENABLE_X64=0."
+        }
+      ]
+    },
+    {
+      "id": "nested-scatter-gpu",
+      "role": "fix",
+      "title": "Nested vmap can leave a full batch axis inside a GPU scatter update window",
+      "summary": "Map a row add or subtract over two batches, sharing the inner indices across the outer batch. For one update window per inner index, the outer batch becomes a window dimension and GPU threads can access widely separated elements. Move that full axis into the scatter batching dimensions during GPU lowering after differentiation. Keep the general lowering for multiple windows or explicitly sharded operands.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/jax-ml/jax/pull/23074",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/jax-ml/jax/issues/39959",
+          "relation": "related"
+        }
+      ],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "7a42c39f6cc9ae5c2652988054a760a694c57389",
+            "title": "Coalesce nested single-window scatter updates on GPU",
+            "original": [
+              "7a42c39f6cc9ae5c2652988054a760a694c57389"
+            ]
+          }
+        ],
+        "why_together": "The implementation and its tests are carried together from release commit d8e9d3cf8420675b93debd4d425b1028c0f96b7f."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "JAX CPU runtime",
+          "repo": "nsiccha/jax",
+          "sha": "d8e9d3cf8420675b93debd4d425b1028c0f96b7f",
+          "build": "jaxlib 0.12.1+nsiccha.zeta1",
+          "why": "The CPU validation uses this release binary with the upstream and merged Python sources."
+        }
+      ],
+      "draft": {
+        "title": "Nested vmap can leave a full batch axis inside a GPU scatter update window",
+        "body": "Map a row add or subtract over two batches, sharing the inner indices across the outer batch. For one update window per inner index, the outer batch becomes a window dimension and GPU threads can access widely separated elements. Move that full axis into the scatter batching dimensions during GPU lowering after differentiation. Keep the general lowering for multiple windows or explicitly sharded operands.\n\nSee [testNestedScatterSingleWindow](https://github.com/nsiccha/jax/blob/7a42c39f6cc9ae5c2652988054a760a694c57389/tests/lax_vmap_test.py) for a regression case.",
+        "prepared_at": "2026-12-13T21:18:48+00:00"
+      },
+      "validation": [
+        {
+          "base": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca",
+          "tests": [
+            "tests/lax_vmap_test.py"
+          ],
+          "result": "passed",
+          "detail": "74 passed and 0 skipped on cpu with jaxlib 0.12.1+nsiccha.zeta1 and the Python sources at 7a42c39f6cc9ae5c2652988054a760a694c57389. Both add and subtract gave the expected values and input_batching_dims = [1]."
+        },
+        {
+          "base": "1508cef5350df5182e41a5ad3ae3fd6873ac35ca",
+          "tests": [
+            "tests/lax_vmap_test.py"
+          ],
+          "result": "passed",
+          "detail": "74 passed and 0 skipped on NVIDIA GeForce RTX 5060 Ti with jaxlib 0.12.1+nsiccha.zeta1 and the Python sources at 7a42c39f6cc9ae5c2652988054a760a694c57389. Both add and subtract gave the expected values and input_batching_dims = [0, 1]."
         }
       ]
     }
