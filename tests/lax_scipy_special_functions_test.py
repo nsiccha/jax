@@ -380,6 +380,33 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     self.assertAllClose(lsp_special.poch(z, m), expected.astype(dtype),
                         rtol=rtol)
 
+  @jtu.sample_product(dtype=float_dtypes)
+  @jax.numpy_dtype_promotion('standard')  # polygamma mixes int n with float x.
+  def testZetaNegativeQ(self, dtype):
+    # Needs a jaxlib built with third_party/stablehlo/zeta_negative_q.patch.
+    # StableHLO's lowering of chlo.zeta is wrong for q below about -8, and
+    # openxla/stablehlo#3051, which fixes that, loses accuracy for q close to 0
+    # and returns infinity for the smallest |q|.
+    q = np.array([-1e-17, -1e-10, -1e-6, -1e-4, -0.3, -9.5, -10.16, -100.25],
+                 dtype=dtype)
+    rtol = {np.float32: 1e-5, np.float64: 1e-12}
+    for x in (2, 3):
+      # zeta(x, q) = sum_{k < m} (q + k)^-x + zeta(x, q + m), with q + m > 0.
+      expected = np.array([
+          sum((v + k) ** -x for k in range(math.ceil(-v)))
+          + osp_special.zeta(x, v + math.ceil(-v))
+          for v in q.astype(np.float64).tolist()
+      ])
+      self.assertAllClose(lsp_special.zeta(dtype(x), q), expected.astype(dtype),
+                          rtol=rtol)
+      # polygamma(n, q) = (-1)^(n + 1) n! zeta(n + 1, q)
+      self.assertAllClose(
+          lsp_special.polygamma(x - 1, q),
+          ((-1) ** x * math.factorial(x - 1) * expected).astype(dtype),
+          rtol=rtol)
+    grad = jax.vmap(jax.grad(lsp_special.digamma))(q)
+    self.assertAllClose(grad, lsp_special.polygamma(1, q), rtol=rtol)
+
   def testWofzAccuracy(self):
     # Verify wofz agrees with scipy over the full complex plane (float32).
     rng = jtu.rand_default(np.random.RandomState(0))
