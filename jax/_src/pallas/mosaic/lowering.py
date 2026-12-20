@@ -15,7 +15,7 @@
 """Module for lowering JAX to Mosaic-compatible MLIR dialects."""
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Hashable, Sequence
+from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
 import contextlib
 import dataclasses
 import functools
@@ -23,10 +23,9 @@ import math
 import string
 from typing import Any, Literal, TYPE_CHECKING, cast
 
-import jax
-from jax import api_util
-from jax import lax
 from jax._src import ad_util
+from jax._src import api
+from jax._src import api_util
 from jax._src import checkify
 from jax._src import config
 from jax._src import core as jax_core
@@ -34,9 +33,11 @@ from jax._src import custom_derivatives
 from jax._src import debugging
 from jax._src import dtypes
 from jax._src import flattree as ft
-from jax._src import linear_util as lu
+from jax._src import lax
 from jax._src import mesh as mesh_lib
+from jax._src import numpy as jnp
 from jax._src import pjit
+from jax._src import random as jax_random
 from jax._src import source_info_util
 from jax._src import state
 from jax._src import traceback_util
@@ -84,7 +85,6 @@ from jax._src.util import safe_map
 from jax._src.util import safe_zip
 from jax._src.util import split_list
 from jax.experimental.mosaic.dialects import tpu
-import jax.numpy as jnp
 import numpy as np
 
 NDIndexer = indexing.NDIndexer
@@ -102,6 +102,7 @@ TPUMemorySpace = (
 )
 VMEM = tpu_core.MemorySpace.VMEM
 SMEM = tpu_core.MemorySpace.SMEM
+HBM = tpu_core.MemorySpace.HBM
 HOST = jax_core.MemorySpace.Host
 SEMAPHORE = tpu_core.MemorySpace.SEMAPHORE
 ANY = pallas_core.MemorySpace.ANY
@@ -443,17 +444,23 @@ def _emit_detached_func(
     output_types: Sequence[ir.Type],
     body_builder: Callable[[list[ir.Value]], Sequence[ir.Value]],
 ) -> func.FuncOp:
-  """Helper to emit a detached FuncOp."""
-  ftype = ir.FunctionType.get(input_types, output_types)
-  func_op = func.FuncOp(name, ftype, ip=False)
-  entry_block = func_op.add_entry_block()
-  try:
-    with ir.InsertionPoint(entry_block):
-      outs = body_builder(list(entry_block.arguments))
-      func.return_(list(outs))
-  except Exception:
-    func_op.operation.erase()
-    raise
+  """Helper to emit a detached FuncOp.
+
+  The function is emitted with an unknown location, so that it does not capture
+  the location of the first callsite. Each callsite adds its own location when
+  the function is inlined.
+  """
+  with ir.Location.unknown():
+    ftype = ir.FunctionType.get(input_types, output_types)
+    func_op = func.FuncOp(name, ftype, ip=False)
+    entry_block = func_op.add_entry_block()
+    try:
+      with ir.InsertionPoint(entry_block):
+        outs = body_builder(list(entry_block.arguments))
+        func.return_(list(outs))
+    except Exception:
+      func_op.operation.erase()
+      raise
   return func_op
 
 
@@ -484,20 +491,17 @@ def _emit_pallas_lowering_rule_as_fun(
   def body_builder(block_args: list[ir.Value]) -> list[ir.Value]:
     if user_grid_indices is not None:
       grid_arity = len(user_grid_indices)
+      grid_args = block_args[:grid_arity]
       rule_args = block_args[grid_arity:]
-      sub_ctx = rule_context.replace(
-          lowering_context=ctx.replace(
-              user_grid_indices=block_args[:grid_arity],
-          )
-      )
     else:
-      sub_ctx = rule_context.replace(
-          lowering_context=ctx.replace(
-              user_grid_indices=None,
-          )
-      )
+      grid_args = None
       rule_args = block_args
-
+    sub_ctx = rule_context.replace(
+        lowering_context=ctx.replace(
+            user_grid_indices=grid_args,
+            name_stack=source_info_util.NameStack(),
+        ),
+    )
     outs = rule(sub_ctx, *rule_args, **params)
 
     flat_outs = list(outs) if primitive.multiple_results else [outs]
@@ -606,6 +610,11 @@ def aval_to_ir_type(
     allow_extended_types: bool = True,
     kernel_type: tpu_core.CoreType,
 ):
+  if isinstance(aval, pallas_core.AbstractRefUnion):
+    raise NotImplementedError(
+        "RefUnion is not supported in `scratch_shapes` or `scratch_types` on"
+        " TPU; use `pl.run_scoped` instead."
+    )
   if allow_extended_types and should_physicalize_dtype(aval.dtype):
     if isinstance(aval, state.AbstractRef):
       # pyrefly: ignore[bad-argument-type]
@@ -662,7 +671,9 @@ def ir_constant(x: Any, mlir_type: ir.Type | None = None) -> ir.Value:
   if mlir_type is None:
     dtype = getattr(x, "dtype", None)
     if dtype is None:
-      if isinstance(x, int):
+      if isinstance(x, bool):
+        mlir_type = ir.IntegerType.get_signless(1)
+      elif isinstance(x, int):
         mlir_type = ir.IntegerType.get_signless(32)
       elif isinstance(x, float):
         mlir_type = ir.F32Type.get()
@@ -706,6 +717,8 @@ _primitives_needing_grid: set[jax_core.Primitive] = {
     primitives.program_id_p,
     lax.axis_index_p,
     pjit.jit_p,
+    jax_core.eval_jaxpr_p,
+    custom_fusion_lib.custom_fusion_p,
 }
 
 
@@ -718,6 +731,16 @@ def _is_acc_aval(aval: Any) -> bool:
 def _is_cacheable_eqn(eqn: jax_core.JaxprEqn) -> bool:
   if eqn.primitive is pjit.jit_p:
     return _is_cacheable_jaxpr(eqn.params["jaxpr"])
+  # Currently we cannot cache eval_jaxpr_p or custom_fusion_p when a pltpu.ACC
+  # ref is created internally (or when the sub-jaxpr contains other uncacheable
+  # ops), so for the time-being we exclude those cases.
+  if eqn.primitive is jax_core.eval_jaxpr_p:
+    return _is_cacheable_jaxpr(eqn.params["call_jaxpr"])
+  if eqn.primitive is custom_fusion_lib.custom_fusion_p:
+    jaxpr = eqn.params["pallas_jaxpr"]
+    if jaxpr is None:
+      jaxpr = eqn.params["jaxpr"]
+    return _is_cacheable_jaxpr(jaxpr)
   return eqn.primitive not in _uncacheable_primitives and not any(
       _is_acc_aval(v.aval) for v in eqn.outvars
   )
@@ -725,7 +748,7 @@ def _is_cacheable_eqn(eqn: jax_core.JaxprEqn) -> bool:
 
 @util.weakref_lru_cache(trace_context_in_key=False)
 def _is_cacheable_jaxpr(jaxpr: jax_core.Jaxpr) -> bool:
-  """Returns whether a pjit sub-jaxpr can be lowered into a cached FuncOp."""
+  """Returns whether a sub-jaxpr can be lowered into a cached FuncOp."""
   return not jaxpr.constvars and all(
       _is_cacheable_eqn(eqn) for eqn in jaxpr.eqns
   )
@@ -1412,7 +1435,7 @@ def lower_jaxpr_into_pipelined_module(
     ) in _mosaic_lowering_dynamic_shape_env.placeholder_to_dim_expr.items():
       top_level_names = list(env.keys())
       if dim_expr not in top_level_names:
-        jitted_eval = jax.jit(
+        jitted_eval = api.jit(
             jax_core.evaluate_shape,
             static_argnames=(
                 "shape",
@@ -1421,7 +1444,7 @@ def lower_jaxpr_into_pipelined_module(
             keep_unused=True,
         )
         stablehlo = export(
-            jitted_eval, platforms=[jax.devices()[0].platform]
+            jitted_eval, platforms=[xla_bridge.devices()[0].platform]
         )(
             (dim_expr,), tuple(args_dimvars), *(env[v] for v in args_dimvars)
         ).mlir_module()
@@ -1484,12 +1507,41 @@ def _get_mesh_shape_and_semantics(
   return mesh_shape, dimension_semantics
 
 
+_ALLOWED_COMPILER_PIPELINE_MEMORY_SPACES = frozenset({
+    (ANY, ANY),
+    (ANY, HBM),
+    (ANY, VMEM),
+    (ANY, SMEM),
+    (HBM, ANY),
+    (HBM, HBM),
+    (HBM, VMEM),
+    (HBM, SMEM),
+    (VMEM, VMEM),
+    (VMEM, ANY),
+    (SMEM, SMEM),
+    (SMEM, ANY),
+    (SEMAPHORE, SEMAPHORE),
+})
+
+
+def _has_unpadded_trivial_window(bm: pallas_core.BlockMapping) -> bool:
+  return (
+      bm.has_trivial_window()
+      and bm.block_aval.shape == bm.array_aval.shape
+      and not any(
+          isinstance(bd, pallas_core.Element) and bd.padding != (0, 0)
+          for bd in bm.block_shape
+      )
+  )
+
+
 def _match_emit_pipeline_eqn(
     jaxpr: jax_core.Jaxpr,
     *,
     num_inputs: int,
     num_scratch: int,
     pallas_mesh: pallas_core.Mesh,
+    input_output_aliases: Mapping[int, int],
 ) -> tuple[dict[str, Any], Any, pallas_core.GridMapping, list[jax_core.Var]]:
   if len(jaxpr.eqns) != 1 or jaxpr.eqns[0].primitive.name != "emit_pipeline":
     raise ValueError(
@@ -1547,14 +1599,22 @@ def _match_emit_pipeline_eqn(
     )
 
   io_invars = jaxpr.invars[grid_mapping.slice_block_ops]
-  scratch_invars = jaxpr.invars[grid_mapping.slice_scratch_ops]
+  scratch_invars = jaxpr.invars[-num_scratch:] if num_scratch else []
+  num_aliased = (
+      len(jaxpr.invars) - num_scratch - len(grid_mapping.block_mappings)
+  )
+  out_to_in = {o: i for i, o in input_output_aliases.items()}
+  aliased_in_idxs = [
+      out_to_in.get(grid_mapping.num_outputs + k, -1)
+      for k in range(max(num_aliased, 0))
+  ]
   refs, _ = tree_util.tracing_registry.flatten(
       params["refs_tree"].unflatten(prim_args.refs_flat),
       lambda x: isinstance(x, state.TransformedRef),
   )
   if (
-      len(jaxpr.invars)
-      != len(grid_mapping.block_mappings) + grid_mapping.num_scratch_operands
+      num_aliased < 0
+      or any(not 0 <= i < grid_mapping.num_inputs for i in aliased_in_idxs)
       or grid_mapping.num_inputs != num_inputs
       or tuple(refs) != tuple(io_invars)
   ):
@@ -1563,15 +1623,59 @@ def _match_emit_pipeline_eqn(
         " input/output Refs positionally without slicing, transforms, or"
         " omission when use_compiler_pipeline_emitter=True."
     )
-  for v in io_invars:
+  num_grid = len(grid_mapping.static_grid)
+  body_jaxpr: jax_core.Jaxpr = params["body_jaxpr"]
+  body_in_vars = {
+      v: i
+      for i, v in enumerate(
+          body_jaxpr.invars[
+              2 * num_grid + 1 : 2 * num_grid + 1 + grid_mapping.num_inputs
+          ]
+      )
+  }
+  mutated_in_set = set(aliased_in_idxs) | {
+      body_in_vars[e.input]
+      for e in body_jaxpr.effects
+      if isinstance(e, (state.WriteEffect, state.AccumEffect))
+      and e.input in body_in_vars
+  }
+  for idx, (v, bm) in enumerate(zip(io_invars, grid_mapping.block_mappings)):
     ms = tpu_core.memory_space_to_tpu_memory_space(
         pallas_core.get_memory_space_aval(v.aval), tpu_core.CoreType.TC
     )
-    if ms not in (ANY, tpu_core.MemorySpace.HBM):
+    bm_ms = tpu_core.memory_space_to_tpu_memory_space(
+        bm.block_aval.memory_space or pallas_core.MemorySpace.DEFAULT,
+        tpu_core.CoreType.TC,
+    )
+    if (ms, bm_ms) not in _ALLOWED_COMPILER_PIPELINE_MEMORY_SPACES:
       raise ValueError(
-          "Expected kernel input/output Refs in HBM or ANY for"
-          f" use_compiler_pipeline_emitter, got {ms}."
+          "Unsupported kernel/BlockSpec memory space pair"
+          f" ({ms}, {bm_ms}) for use_compiler_pipeline_emitter."
       )
+    if idx in mutated_in_set and bm_ms not in (ANY, HBM, ms):
+      raise ValueError(
+          "Mutated input Refs with use_compiler_pipeline_emitter require a"
+          " BlockSpec in ANY, HBM, or a matching memory_space; got ref in"
+          f" {ms} with BlockSpec in {bm_ms}."
+      )
+    if (
+        idx in mutated_in_set
+        or bm_ms == SEMAPHORE
+        or (idx >= grid_mapping.num_inputs and ms == SMEM)
+    ) and not _has_unpadded_trivial_window(bm):
+      raise ValueError(
+          "Non-trivial or padded windows are not supported for mutated input"
+          " Refs, SEMAPHORE refs, or SMEM outputs with"
+          " use_compiler_pipeline_emitter."
+      )
+  if aliased_in_idxs:
+    grid_mapping = grid_mapping.replace(
+        block_mappings=(
+            *grid_mapping.block_mappings,
+            *(grid_mapping.block_mappings[i] for i in aliased_in_idxs),
+        ),
+        num_outputs=grid_mapping.num_outputs + len(aliased_in_idxs),
+    )
   if not set(prim_args.body_consts).issubset(scratch_invars):
     raise ValueError(
         "pltpu.emit_pipeline body may only close over top-level kernel"
@@ -1602,6 +1706,7 @@ def lower_emit_pipeline_into_pipelined_module(
     dynamic_shape_replacement_enabled: bool = False,
     num_inputs: int,
     num_scratch: int,
+    input_output_aliases: Mapping[int, int],
     fuse_transposed_lhs_in_matmul: bool = False,
 ) -> None:
   if pallas_mesh is None:
@@ -1623,15 +1728,19 @@ def lower_emit_pipeline_into_pipelined_module(
       num_inputs=num_inputs,
       num_scratch=num_scratch,
       pallas_mesh=pallas_mesh,
+      input_output_aliases=input_output_aliases,
   )
 
   num_grid = len(grid_mapping.static_grid)
   body_jaxpr: jax_core.Jaxpr = params["body_jaxpr"]
   io_vars = body_jaxpr.invars[2 * num_grid + 1 :]
-  assert len(io_vars) == len(grid_mapping.block_mappings)
+  num_aliased_outs = len(grid_mapping.block_mappings) - len(io_vars)
+  assert num_aliased_outs >= 0
 
   def new_body(*args):
-    io_args, scratch_args = split_list(args, [len(io_vars)])
+    io_args, _, scratch_args = split_list(
+        args, [len(io_vars), num_aliased_outs]
+    )
     scratch_by_invar = dict(zip(scratch_invars, scratch_args))
     consts = [scratch_by_invar[v] for v in prim_args.body_consts]
     idx = [primitives.program_id(i) for i in range(num_grid)]
@@ -1644,7 +1753,11 @@ def lower_emit_pipeline_into_pipelined_module(
         body_jaxpr, consts, *idx, local_idx, *sizes, *io_args
     )
 
-  in_avals = [*(v.aval for v in io_vars), *grid_mapping.scratch_avals]
+  in_avals = [
+      *(v.aval for v in io_vars),
+      *(bm.block_aval for bm in grid_mapping.block_mappings[len(io_vars) :]),
+      *grid_mapping.scratch_avals,
+  ]
   with grid_mapping.trace_env():
     pipelined_jaxpr, _ = pe.trace_to_jaxpr_nocache(
         new_body,
@@ -1982,7 +2095,9 @@ def _compute_name_stack_updates(
 
 
 def jaxpr_subcomp(
-    ctx: LoweringContext, jaxpr: jax_core.Jaxpr, *args: ir.Value | AccRef
+    ctx: LoweringContext,
+    jaxpr: jax_core.Jaxpr,
+    *args: ir.Value | AccRef | _RefUnionBundle,
 ) -> list[ir.Value]:
   assert not jaxpr.constvars
   env = {}
@@ -2002,7 +2117,9 @@ def jaxpr_subcomp(
     return atom.val if isinstance(atom, jax_core.Literal) else env[atom]
 
   def write_env(var: jax_core.Var, val):
-    is_valid_type = isinstance(val, (ir.Value, KeyScalarBundle, AccRef))
+    is_valid_type = isinstance(
+        val, (ir.Value, KeyScalarBundle, AccRef, _RefUnionBundle)
+    )
     assert is_valid_type, type(val)
     env[var] = val
 
@@ -2116,6 +2233,12 @@ def jaxpr_subcomp(
 
           ans = outs if eqn.primitive.multiple_results else outs[0]
         else:
+          # Region rules lower their bodies with `ctx.name_stack`, so set it to
+          # the full name stack of the equation while the rule runs. Set it in
+          # place rather than copying `ctx`, so that state such as
+          # `accumulator_offsets` stays shared.
+          saved_name_stack = ctx.name_stack
+          ctx.name_stack = eqn_name_stack
           try:
             assert rule_context is not None
             ans = lowering_rules[ctx.kernel_type][eqn.primitive](
@@ -2136,6 +2259,8 @@ def jaxpr_subcomp(
               tb = eqn.source_info.traceback.as_python_traceback()
               new_error.__traceback__ = traceback_util.filter_traceback(tb)
             raise new_error from e
+          finally:
+            ctx.name_stack = saved_name_stack
       else:
         raise NotImplementedError(
             "Unimplemented primitive in Pallas TPU lowering for"
@@ -2175,8 +2300,8 @@ def _ensure_mlir_value(val: object, aval: ShapedAbstractValue) -> ir.Value:
 
 def _ensure_valid_argument(
     val: object, aval: ShapedAbstractValue
-) -> ir.Value | AccRef | KeyScalarBundle:
-  if isinstance(val, (AccRef, KeyScalarBundle)):
+) -> ir.Value | AccRef | KeyScalarBundle | _RefUnionBundle:
+  if isinstance(val, (AccRef, KeyScalarBundle, _RefUnionBundle)):
     return val
   return _ensure_mlir_value(val, aval)
 
@@ -2526,6 +2651,12 @@ def _transform_ref(
   assumption = None
   for transform in transforms:
     match transform:
+      case pallas_core.ExtractAliasedRef(_, idx):
+        ref = ref.refs[idx]
+        member_aval = transform.transform_type(ref_ty)
+        ref_block_shape = _maybe_physicalize_block_shape(
+            member_aval, member_aval.shape
+        )
       case NDIndexer():
         ref, ref_block_shape = _slice_memref(
             ref, transform, ref_ty, ref_block_shape
@@ -2539,6 +2670,10 @@ def _transform_ref(
             ref, transform, ref_ty, ref_block_shape
         )
       case pallas_core.PadTransform():
+        if kernel_type != tpu_core.CoreType.TC:
+          raise NotImplementedError(
+              f"pad_ref is only supported on TensorCore. Got {kernel_type}."
+          )
         ref, ref_block_shape = _pad_memref(ref, transform, ref_block_shape)
       case state_types.MemorySpaceCastTransform():
         ref, ref_block_shape = _memory_space_cast_memref(
@@ -2622,6 +2757,17 @@ class KeyScalarBundle:
   """
   key_shape: tuple[int, ...]
   scalars: Sequence[ir.OpResult]
+
+
+@functools.partial(
+    tree_util._register_dataclass,
+    data_fields=["refs"],
+    meta_fields=[],
+    registry=ft.tracing_registry,
+)
+@dataclasses.dataclass(frozen=True)
+class _RefUnionBundle:
+  refs: tuple[ir.Value, ...]
 
 def _canonicalize_transforms_to_indexer(
       ref_aval,
@@ -3915,7 +4061,7 @@ def _fold_and_get_constant_value(x):
     return None
 
 
-@register_lowering_rule(lax.stop_gradient_p)
+@register_lowering_rule(ad_util.stop_gradient_p)
 def _stop_gradient_lowering_rule(_: LoweringRuleContext, x):
   return x
 
@@ -4055,7 +4201,7 @@ def _top_k_impl(operand, *, k: int, axis: int = -1, carried_idx=None):
   idxs = []
   curr = operand
   for _ in range(k):
-    idx = lax.argmax(curr, axis=axis, index_dtype=index_dtype)
+    idx = lax_internal.argmax(curr, axis=axis, index_dtype=index_dtype)
     val = jnp.max(curr, axis=axis)
     mask = iota == jnp.expand_dims(idx, axis)
     if carried_idx is not None:
@@ -4222,6 +4368,11 @@ def _sub_lowering_rule(ctx: LoweringRuleContext, x, y):
     lax.mul_p, kernel_types=[*tpu_core.CoreType], ensure_mlir_values=False
 )
 def _mul_lowering_rule(ctx: LoweringRuleContext, x, y, *, out_dtype):
+  if out_dtype is not None:
+    x, y = map(_ensure_mlir_value, (x, y), ctx.avals_in)
+    return lower_fun(
+        lambda x, y: lax.mul(x.astype(out_dtype), y.astype(out_dtype))
+    )(ctx, x, y)
   x, y = _bcast(
       x,
       y,
@@ -4230,10 +4381,6 @@ def _mul_lowering_rule(ctx: LoweringRuleContext, x, y, *, out_dtype):
       ctx.avals_out[0],
       ctx.lowering_context.dynamic_shape_replacement_fn,
   )
-  if out_dtype is not None:
-    convert_to_out_dtype = lower_fun(lambda x: x.astype(out_dtype))
-    x = convert_to_out_dtype(ctx, x)
-    y = convert_to_out_dtype(ctx, y)
   (aval_out,) = ctx.avals_out
   if jnp.issubdtype(aval_out.dtype, jnp.integer):
     return arith.muli(x, y)
@@ -4243,7 +4390,7 @@ def _mul_lowering_rule(ctx: LoweringRuleContext, x, y, *, out_dtype):
 
 
 @register_lowering_rule(
-    lax.mulhi_p,
+    lax_internal.mulhi_p,
     kernel_types=[*tpu_core.CoreType],
     ensure_mlir_values=False,
 )
@@ -4318,11 +4465,11 @@ def _abs_lowering_rule(ctx: LoweringRuleContext, x):
   raise NotImplementedError(aval_out.dtype)
 
 
-@register_lowering_rule(
-    lax.neg_p, kernel_types=[*tpu_core.CoreType], ensure_mlir_values=False
-)
+@register_lowering_rule(lax.neg_p, kernel_types=[*tpu_core.CoreType])
 def _neg_lowering_rule(ctx: LoweringRuleContext, x):
   (x_aval,) = ctx.avals_in
+  if jnp.issubdtype(x_aval.dtype, jnp.floating):
+    return arith.negf(x)
   new_ctx = ctx.replace(
       avals_in=(jax_core.ShapedArray((), x_aval.dtype), x_aval),
       block_shapes=((), *ctx.block_shapes)
@@ -4341,30 +4488,30 @@ def _sign_lowering_rule(ctx: LoweringRuleContext, x):
     if jnp.issubdtype(x.dtype, jnp.floating):
       # On modern TPUs, stay in 16-bit for bf16.
       if dtype == jnp.bfloat16 and tpu_has_native_bf16:
-        ix = lax.bitcast_convert_type(x, jnp.uint16)
+        ix = lax_internal.bitcast_convert_type(x, jnp.uint16)
         sign_bit = lax.bitwise_and(ix, jnp.uint16(0x8000))
         sign_val_i = lax.bitwise_or(jnp.uint16(0x3F80), sign_bit)
-        sign_val = lax.bitcast_convert_type(sign_val_i, jnp.bfloat16)
+        sign_val = lax_internal.bitcast_convert_type(sign_val_i, jnp.bfloat16)
         # By checking abs(x) > 0.0 we handle NaN and +/-0.0.
         return jnp.where(jnp.abs(x) > 0.0, sign_val, x)
 
       # f32 path for f32 inputs or older TPUs.
       x32 = x.astype(jnp.float32)
-      ix = lax.bitcast_convert_type(x32, jnp.uint32)
+      ix = lax_internal.bitcast_convert_type(x32, jnp.uint32)
       sign_bit = lax.bitwise_and(ix, jnp.uint32(0x80000000))
       sign_val_i = lax.bitwise_or(jnp.uint32(0x3F800000), sign_bit)
-      sign_val = lax.bitcast_convert_type(sign_val_i, jnp.float32)
+      sign_val = lax_internal.bitcast_convert_type(sign_val_i, jnp.float32)
       # By checking abs(x32) > 0.0 we handle NaN and +/-0.0.
       res = jnp.where(jnp.abs(x32) > 0.0, sign_val, x32)
 
       if dtype == jnp.bfloat16:
         assert not tpu_has_native_bf16
         # Drop the rightmost 16 bits, which are all zero.
-        res_i = lax.bitcast_convert_type(res, jnp.uint32)
+        res_i = lax_internal.bitcast_convert_type(res, jnp.uint32)
         res_u16 = lax.convert_element_type(
             lax.shift_right_logical(res_i, jnp.uint32(16)), jnp.uint16
         )
-        return lax.bitcast_convert_type(res_u16, jnp.bfloat16)
+        return lax_internal.bitcast_convert_type(res_u16, jnp.bfloat16)
       return res.astype(dtype)
 
     if jnp.issubdtype(x.dtype, jnp.signedinteger):
@@ -4881,6 +5028,7 @@ def _lower_jaxpr_to_for_loop(ctx: LoweringRuleContext,
       lowering_context = ctx.lowering_context.replace(
           block_shapes=ctx.block_shapes,
           user_grid_indices=block_grid_indices,
+          name_stack=source_info_util.NameStack(),
       )
       block_consts, block_rest = split_list(block_rest, [len(consts_ft)])
       return jaxpr_subcomp(
@@ -4947,9 +5095,8 @@ def _lower_jaxpr_to_for_loop(ctx: LoweringRuleContext,
     has_static_remainder = False
     has_dynamic_remainder = False
   elif is_static_steps:
-    num_steps_int = cast(int, num_steps)
-    main_steps = num_steps_int // unroll
-    remainder = num_steps_int % unroll
+    main_steps = num_steps // unroll
+    remainder = num_steps % unroll
 
     main_range = main_steps * unroll
     main_ubd = arith.addi(
@@ -5266,7 +5413,7 @@ def _custom_jvp_call_lowering_rule(
     ctx: LoweringRuleContext,
     *args,
     call_jaxpr: jax_core.Jaxpr,
-    jvp_jaxpr_fun: lu.WrappedFun,
+    jvp_jaxpr_fun,
     num_consts: int,
     symbolic_zeros: bool,
 ):
@@ -5345,7 +5492,7 @@ def _num_programs_lowering_rule(ctx: LoweringRuleContext, *, axis: int):
   return tpu.iteration_bound(i)
 
 
-@register_lowering_rule(lax.tile_p)
+@register_lowering_rule(lax_internal.tile_p)
 def _tile_lowering_rule(ctx: LoweringRuleContext, x, *, reps):
   del ctx  # Unused.
   for axis, repeats in enumerate(reps):
@@ -5365,6 +5512,93 @@ def _roll_lowering_rule(
       stride=stride,
       stride_dimension=stride_axis,
   )
+
+
+@register_lowering_rule(lax.rev_p)
+def _rev_lowering_rule(ctx: LoweringRuleContext, x, *, dimensions):
+  x_aval, = ctx.avals_in
+  shape = x_aval.shape
+  dims = tuple(axis for axis in dimensions if shape[axis] > 1)
+  if not dims:
+    return x
+
+  def _rev(val):
+    rank = val.ndim
+    for axis in dims:
+      if axis < rank - 2:
+        parts = lax.split(val, (1,) * shape[axis], axis)[::-1]
+        val = lax.concatenate(parts, axis)
+    minor_dims = tuple(axis for axis in dims if axis >= rank - 2)
+    if not minor_dims:
+      return val
+
+    is_bool = val.dtype == jnp.bool_
+    bitwidth = 32 if is_bool else dtypes.itemsize_bits(val.dtype)
+    if bitwidth not in (8, 16, 32):
+      raise NotImplementedError(
+          "lax.rev on Mosaic TPU only supports bool and 8-, 16-, or 32-bit"
+          f" types, got {val.dtype}")
+    info = tpu_info.get_tpu_info()
+    tpu_gen, lanes = info.generation, info.num_lanes
+    lane_min_gen = (
+        6 if bitwidth == 16 else (5 if rank == 1 and bitwidth == 8 else 4))
+    sublane_min_gen = 5 if bitwidth == 32 else 6
+    min_gen = max(
+        lane_min_gen if axis == rank - 1 else sublane_min_gen
+        for axis in minor_dims)
+    if tpu_gen < min_gen:
+      raise NotImplementedError(
+          f"lax.rev of {val.dtype}{list(shape)} along dimensions={dimensions}"
+          f" requires TPU v{min_gen}+, got TPU v{tpu_gen}")
+    idx_dtype = {8: jnp.uint8, 16: jnp.uint16, 32: jnp.uint32}[bitwidth]
+    sub_tile = info.num_sublanes * (32 // bitwidth)
+
+    def rev_minor(arr, axis):
+      axis_size = arr.shape[axis]
+      tile = lanes if axis == arr.ndim - 1 else sub_tile
+      # arith.xori lowers natively for i8/i16/i32; arith.subi needs i16/i32.
+      fits_tile = axis_size <= tile and (
+          bitwidth != 8 or axis_size & (axis_size - 1) == 0)
+      chunk_size = axis_size if fits_tile else tile
+      idx = lax.broadcasted_iota(
+          idx_dtype, (*arr.shape[:axis], chunk_size, *arr.shape[axis + 1:]),
+          axis)
+      last = idx_dtype(chunk_size - 1)
+      rev_idx = (
+          last - idx if chunk_size & (chunk_size - 1)
+          else lax.bitwise_xor(idx, last))[..., None]
+      batch = tuple(i for i in range(arr.ndim) if i != axis)
+      dnums = lax.GatherDimensionNumbers((), (axis,), (axis,), batch, batch)
+      rem = axis_size % chunk_size
+      sizes = (
+          *[chunk_size] * (axis_size // chunk_size), *([rem] if rem else []))
+      chunks = [lax.gather(chunk, rev_idx, dnums, (1,) * arr.ndim)
+                for chunk in lax.split(arr, sizes, axis)]
+      if not rem:
+        return lax.concatenate(chunks[::-1], axis)
+      else:
+        # Reversed tail sits in `[chunk_size - rem, chunk_size)`; roll to 0.
+        arr = lax.concatenate([*chunks[-2::-1], chunks[-1]], axis)
+        arr = tpu_primitives.roll(arr, jnp.int32(rem), axis)
+        return lax.slice_in_dim(arr, 0, axis_size, axis=axis)
+
+    if is_bool:
+      val = val.astype(jnp.int32)
+    if rank == 1:
+      axis_size, = shape
+      if axis_size > lanes and tpu_gen >= sublane_min_gen:
+        if pad := (-axis_size) % lanes:
+          val = lax.concatenate([val[:pad], val], 0)
+        folded = rev_minor(rev_minor(val.reshape(-1, lanes), 0), 1)
+        val = folded.reshape(-1)[:axis_size]
+      else:
+        val = rev_minor(val.reshape(1, axis_size), 1).reshape(axis_size)
+    else:
+      for axis in minor_dims:
+        val = rev_minor(val, axis)
+    return val.astype(jnp.bool_) if is_bool else val
+
+  return lower_fun(_rev)(ctx, x)
 
 
 @register_lowering_rule(lax.slice_p, kernel_types=[*tpu_core.CoreType])
@@ -5616,7 +5850,7 @@ def _bitcast_convert_type_lowering_rule(
   return arith.bitcast(out_type, x)
 
 
-def _poison_memref(ref: ir.Value):
+def _poison_memref(ref: ir.Value, memory_space: AnyMemorySpace):
   memref_type = ref.type
   elem_type = memref_type.element_type
 
@@ -5634,22 +5868,73 @@ def _poison_memref(ref: ir.Value):
     )
 
   shape = memref_type.shape
-  if not shape:
-    memref.store(poison_val, ref, [])
-    return
+  zero = _make_index(0)
+  match memory_space:
+    case tpu_core.MemorySpace.VMEM:
+      vector_type = ir.VectorType.get(shape, elem_type)
+      poison_vec = vector.broadcast(vector_type, poison_val)
+      vector.store(poison_vec, ref, [zero] * len(shape))
+    case tpu_core.MemorySpace.SMEM:
+      one = _make_index(1)
+      bounds = [_make_index(d) for d in shape]
 
-  vector_type = ir.VectorType.get(shape, elem_type)
-  poison_vec = vector.broadcast(vector_type, poison_val)
+      # SMEM refs can be tiled, so loop per axis instead of flattening.
+      def _store(dim_idx: int, indices: list[ir.Value]):
+        if dim_idx == len(bounds):
+          memref.store(poison_val, ref, indices)
+          return
+        loop = scf.ForOp(zero, bounds[dim_idx], one)
+        with ir.InsertionPoint(loop.body):
+          _store(dim_idx + 1, [*indices, loop.induction_variable])
+          scf.yield_([])
 
-  index_type = ir.IndexType.get()
-  zero = arith.constant(index_type, 0)
-  indices = [zero] * len(shape)
-  vector.store(poison_vec, ref, indices)
+      _store(0, [])
+    case _:
+      raise NotImplementedError(
+          f"Buffer poisoning is not supported for {memory_space!r}."
+      )
 
 
 def _alloc_value(
     aval: jax_core.AbstractValue | ShapedAbstractValue, *, ctx: LoweringRuleContext
-) -> ir.Value | AccRef:
+) -> ir.Value | AccRef | _RefUnionBundle:
+  if isinstance(aval, pallas_core.AbstractRefUnion):
+    if ctx.lowering_context.kernel_type is not tpu_core.CoreType.TC:
+      raise NotImplementedError(
+          "RefUnion is only supported on TensorCore, got"
+          f" {ctx.lowering_context.kernel_type}."
+      )
+    # TODO(slebedev): Remove once minimum jaxlib includes `tpu.AllocaUnionOp`.
+    if not hasattr(tpu, "AllocaUnionOp"):
+      raise NotImplementedError("RefUnion requires a newer jaxlib.")
+    # TODO(slebedev): Remove after 2027-01-09 once `_FWD_COMPAT_VERSION >= 22`.
+    if ctx.forward_compatible or ctx.lowering_context.backend is None:
+      raise NotImplementedError(
+          "RefUnion is not supported in forward-compatible mode or without a"
+          " TPU backend."
+      )
+    # TODO(slebedev): Remove once minimum libtpu is >= 0.0.55.
+    if not ctx.is_libtpu_at_least("0.0.55"):
+      raise NotImplementedError("RefUnion requires libtpu >= 0.0.55.")
+    memory_space = tpu_core.memory_space_to_tpu_memory_space(
+        aval.memory_space, ctx.lowering_context.kernel_type
+    )
+    if memory_space not in (VMEM, SMEM):
+      raise ValueError(
+          "RefUnion on TPU only supports VMEM and SMEM, got"
+          f" {aval.memory_space}."
+      )
+    group_sizes = [
+        len(leaves)
+        for group in aval.refs
+        if (leaves := tree_util.tree_leaves(group))
+    ]
+    result_types = map(ctx.aval_to_ir_type, tree_util.tree_leaves(aval.refs))
+    op = tpu.AllocaUnionOp(result_types, group_sizes)
+    if pallas_core.poison_buffers_enabled():
+      for res in op.results:
+        _poison_memref(res, memory_space)
+    return _RefUnionBundle(tuple(op.results))
   if isinstance(aval, state.AbstractRef):
     kernel_type = ctx.lowering_context.kernel_type
     memory_space = tpu_core.memory_space_to_tpu_memory_space(
@@ -5681,7 +5966,7 @@ def _alloc_value(
     assert isinstance(memref_type, ir.MemRefType)
     res = memref.alloca(memref_type, [], [])
     if pallas_core.poison_buffers_enabled():
-      _poison_memref(res)
+      _poison_memref(res, memory_space)
     return res
   elif isinstance(aval, tpu_core.AbstractSemaphore):
     memref_type = ctx.aval_to_ir_type(aval, memory_space=SEMAPHORE)
@@ -5707,10 +5992,13 @@ def _run_scoped_lowering_rule(
   old_accumulator_offsets = ctx.lowering_context.accumulator_offsets[:]
   with ir.InsertionPoint(region.body):
     args = map(lambda aval: _alloc_value(aval, ctx=ctx), in_avals)
-    block_shapes = tuple(a.shape if isinstance(a, state.AbstractRef) else None
-                         for a in in_avals)
-    block_shapes = tuple(map(_maybe_physicalize_block_shape,
-                             in_avals, block_shapes))
+    block_shapes = tuple(
+        _maybe_physicalize_block_shape(a, a.shape)
+        if isinstance(a, state.AbstractRef)
+        and not isinstance(a, pallas_core.AbstractRefUnion)
+        else None
+        for a in in_avals
+    )
     lowering_ctx = ctx.lowering_context.replace(
         block_shapes=(*ctx.block_shapes, *block_shapes)
     )
@@ -6090,7 +6378,7 @@ def lower_with_transformed_refs(
   # If block_shapes is not provided, infer them from the avals.
   if block_shapes is None:
     aval_leaves, tree = tpu_primitives._dma_flatten(avals)
-    aval_shapes = jax.tree.map(lambda x: x.shape, aval_leaves)
+    aval_shapes = tree_util.tree_map(lambda x: x.shape, aval_leaves)
     (block_shapes,) = _dma_unflatten(tree, aval_shapes)
   args = list(zip(args, avals, block_shapes))
   return _lower_transformed_refs(f, [], args, kernel_type=kernel_type)
@@ -6144,8 +6432,11 @@ def _lower_single_transformed_ref(
 
   def new_f(*newf_args):
     prev, (x,), rest = split_list(newf_args, [len(prev_args), 1])
+    block_shape = (
+        None if isinstance(aval, pallas_core.AbstractRefUnion) else aval.shape
+    )
     new_x, _ = _transform_ref(
-        x, aval, ref_ty.ref.shape, ref.transforms, kernel_type=kernel_type
+        x, aval, block_shape, ref.transforms, kernel_type=kernel_type
     )
     return f(*prev, new_x, *rest)
 
@@ -6438,7 +6729,7 @@ def random_bits_lowering(ctx: LoweringRuleContext, keys, *, bit_width, shape,
       return (impl.random_bits(key, bit_width, shape),)
   else:
     def _proxy_fn(key, bit_width, shape):
-      key = jax.random.key_data(key).astype(jnp.uint32)
+      key = jax_random.key_data(key).astype(jnp.uint32)
       return prng._call_impl_random_bits(impl, key, bit_width, shape, num_streams)
   bits_lowering = lower_fun(_proxy_fn)
   return bits_lowering(ctx, keys, bit_width=bit_width, shape=shape)
@@ -6511,11 +6802,11 @@ def _check_lowering_rule(
   if not pallas_core.debug_checks_enabled():
     return []
 
-  error = jax.tree.unflatten(err_tree, err_args)
+  error = tree_util.tree_unflatten(err_tree, err_args)
   [pred] = error._pred.values()
   [exception_tree] = error._metadata.values()
   [payload] = error._payload.values()
-  exception = jax.tree.unflatten(exception_tree, payload)
+  exception = tree_util.tree_unflatten(exception_tree, payload)
   assert isinstance(exception, checkify.FailedCheckError)
   assert isinstance(exception, checkify.FailedCheckError)
 
@@ -6530,7 +6821,7 @@ def _check_lowering_rule(
 @register_lowering_rule(threefry2x32.threefry2x32_p)
 def _threefry2x32_lowering(ctx: LoweringRuleContext, k1, k2, m1, m2):
   def _lower_fun(k1, k2, m1, m2):
-    with jax.named_scope("threefry2x32"):
+    with api.named_scope("threefry2x32"):
       res = threefry2x32._threefry2x32_lowering(k1, k2, m1, m2, use_rolled_loops=False)
     return res
 
@@ -6647,7 +6938,7 @@ def _dim_as_value_lowering(ctx: LoweringRuleContext, *, dim):
 @register_lowering_rule(
     tpu_primitives.touch_p, kernel_types=[*tpu_core.CoreType]
 )
-def _touch_lowering_rule(ctx: LoweringRuleContext, x: jax.Array):
+def _touch_lowering_rule(ctx: LoweringRuleContext, x: Array):
   del ctx, x
   return []
 
@@ -6702,7 +6993,7 @@ def _matmul_acc_lhs_lowering_rule(
     acc_transforms_tree,
 ):
   del ctx
-  acc_transforms = jax.tree.unflatten(acc_transforms_tree, flat_acc_transforms)
+  acc_transforms = tree_util.tree_unflatten(acc_transforms_tree, flat_acc_transforms)
   if acc_transforms:
     raise NotImplementedError("Transforms not supported for matmul_acc_lhs.")
   staged_rhs_kwarg: dict[str, Any] = {}
@@ -6719,7 +7010,7 @@ def _matmul_pop_lowering_rule(
     *flat_acc_transforms,
     acc_transforms_tree,
 ):
-  acc_transforms = jax.tree.unflatten(acc_transforms_tree, flat_acc_transforms)
+  acc_transforms = tree_util.tree_unflatten(acc_transforms_tree, flat_acc_transforms)
   if acc_transforms:
     raise NotImplementedError("Transforms not supported for matmul_pop.")
   return tpu.matmul_pop(
@@ -6750,7 +7041,7 @@ def _matmul_pop_fifo_lowering_rule(
     *,
     mxu_index: int,
     shape: tuple[int, int],
-    dtype: jax.typing.DTypeLike,
+    dtype: DTypeLike,
 ):
   return tpu.matmul_pop_fifo(
       ir.VectorType.get(

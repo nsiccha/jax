@@ -12,37 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Trusted Computing Base (TCB) for Lean-extracted verified numerics kernels.
-# Hand-written C++ code in this package MUST be audited for soundness and MUST
-# NOT depend on `//tests/numerics/verified/untrusted/...`.
+# Untrusted C++ components:
+# - `generated_base_inl.h`: machine-extracted from `untrusted/*.lean`.
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//jaxlib:jax.bzl", "jax_visibility")
 
 licenses(["notice"])
 
 package(
     default_applicable_licenses = [],
-    default_visibility = ["//tests/numerics/verified:__subpackages__"],
+    default_visibility = ["//tests/numerics/verified:__pkg__"],
+)
+
+# Exported for Lean C++ codegen golden tests.
+exports_files(
+    ["generated_base_inl.h"],
+    visibility = jax_visibility("verified_numerics"),
+)
+
+filegroup(
+    name = "all_generated_headers",
+    srcs = glob(["generated_*_inl.h"]),
+    visibility = jax_visibility("verified_numerics"),
 )
 
 cc_library(
-    name = "tuple",
+    name = "generated_base",
     testonly = True,
-    hdrs = ["tuple.h"],
-)
-
-cc_library(
-    name = "lane",
-    testonly = True,
-    hdrs = ["lane.h"],
-)
-
-cc_library(
-    name = "hwy_lane",
-    testonly = True,
-    textual_hdrs = ["hwy_lane_inl.h"],
-    deps = [
-        ":lane",
-        "@highway//:hwy",
-    ],
+    textual_hdrs = ["generated_base_inl.h"],
 )

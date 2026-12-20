@@ -167,7 +167,7 @@ def poison_buffers_enabled() -> bool:
 
 def debug_check(condition, message):
   """Check the condition if
-  :func:`~jax.experimental.pallas.enable_debug_checks` is set, otherwise
+  :func:`~jax.pallas.enable_debug_checks` is set, otherwise
   do nothing.
   """
   return checkify.debug_check(condition, message)
@@ -1550,9 +1550,9 @@ type ScratchShapeTree = (
 
 @dataclasses.dataclass(init=False, kw_only=True)
 class GridSpec:
-  """Encodes the grid parameters for :func:`jax.experimental.pallas.pallas_call`.
+  """Encodes the grid parameters for :func:`jax.pallas.pallas_call`.
 
-  See the documentation for :func:`jax.experimental.pallas.pallas_call`,
+  See the documentation for :func:`jax.pallas.pallas_call`,
   and also :ref:`pallas_grids_and_blockspecs` for a more detailed
   description of the parameters.
   """
@@ -1927,7 +1927,7 @@ class Mesh(Protocol):
     ...
 
   def discharges_effect(self, effect: jax_core.Effect) -> bool:
-    ...
+    return kernel_local_effects.contains(effect)
 
   def check_is_compatible_with(self, other_mesh):
     """Raise if this mesh (e.g., its axes names) cannot be used with other_mesh.

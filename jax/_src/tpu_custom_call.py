@@ -74,6 +74,8 @@ ir_version_override: Callable[[], int | None] | None = None
 # TODO(slebedev): Bump to 19 after 2026-11-21.
 # TODO(praveenbatra): Bump to 21 after 2026-12-30.
 # TODO(slebedev): Bump to 22 after 2027-01-09.
+# TODO(b/553486062): Bump to 23 after 2027-01-15.
+# TODO(b/542678892): Bump to 24 after 2027-01-19.
 _FWD_COMPAT_VERSION = 15
 def get_ir_version(ctx: mlir.LoweringRuleContext) -> int | None:
   backend = ctx.module_context.get_backend(optional=True)
@@ -83,6 +85,8 @@ def get_ir_version(ctx: mlir.LoweringRuleContext) -> int | None:
     return ir_version_override()
   if not cloud_tpu_init.is_libtpu_at_least("0.0.55"):
     return 20
+  if not cloud_tpu_init.is_libtpu_at_least("0.0.56"):
+    return 22
   return None
 
 
@@ -210,6 +214,7 @@ class CustomCallBackendConfig:
   shape_invariant_numerics: bool
   sparse_core_config: SparseCoreConfig | None = None
   debug_locations: bytes | None = None
+  is_mixed_tc_sc: bool = False
 
   def __post_init__(self):
     if self.allow_input_fusion is not None:
@@ -463,6 +468,8 @@ def _tpu_custom_call_lowering(
   # information.
   if kernel_name is not None:
     extra_attributes = dict(kernel_name=ir.StringAttr.get(kernel_name))
+  if config.is_mixed_tc_sc:
+    _check_mixed_tc_sc_supported(ctx)
   # If the IR version we originally generated the ASM string with is not the
   # same as the one we should have used, we need to downgrade the ASM string.
   ir_version = get_ir_version(ctx)
@@ -496,6 +503,8 @@ def _tpu_custom_call_lowering(
     metadata_dict["xla_allow_dce_side_effecting_op"] = ir.StringAttr.get("true")
   if metadata_dict:
     call.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(metadata_dict)
+  mlir.wrap_compute_type_in_place(ctx, call.operation)
+  mlir.wrap_xla_metadata_in_place(ctx, call.operation)
   return call.results
 
 
@@ -549,10 +558,25 @@ def _lower_mosaic_module_to_asm(
 
 
 _TC_CORE_TYPE = "#tpu.core_type<tc>"
+_SC_SCALAR_CORE_TYPE = "#tpu.core_type<sc_scalar_subcore>"
 _SC_CORE_TYPES = frozenset((
-    "#tpu.core_type<sc_scalar_subcore>",
+    _SC_SCALAR_CORE_TYPE,
     "#tpu.core_type<sc_vector_subcore>",
 ))
+
+
+# TODO(rdyro): Remove once libtpu 0.0.55 is older than the forward-compat
+# window.
+def _check_mixed_tc_sc_supported(
+    ctx: mlir.LoweringRuleContext | None,
+) -> None:
+  if not cloud_tpu_init.is_libtpu_at_least("0.0.55") or (
+      ctx is not None and ctx.is_forward_compat()
+  ):
+    raise NotImplementedError(
+        "Mixed TensorCore and SparseCore kernels require libtpu >= 0.0.55"
+        " and are not supported in forward-compatibility mode."
+    )
 
 
 def _get_core_types(module: ir.Module) -> set[str]:
@@ -676,11 +700,13 @@ def _lower_to_custom_call_config(
   seen_core_types = _get_core_types(module)
   has_tc_func = _TC_CORE_TYPE in seen_core_types
   has_sc_func = bool(_SC_CORE_TYPES & seen_core_types)
-  if has_tc_func and has_sc_func and needs_layout_passes is False:
-    raise ValueError(
-        "needs_layout_passes=False is not supported for kernels with both"
-        " TensorCore and SparseCore subkernels."
-    )
+  if has_tc_func and has_sc_func:
+    _check_mixed_tc_sc_supported(ctx)
+    if needs_layout_passes is False:
+      raise ValueError(
+          "needs_layout_passes=False is not supported for kernels with both"
+          " TensorCore and SparseCore subkernels."
+      )
   needs_hlo_passes = config.jax_mosaic_allow_hlo.value
   # TC kernels (including unannotated modules) always require layout passes.
   needs_layout_passes = needs_layout_passes or has_tc_func or not has_sc_func
@@ -700,6 +726,45 @@ def _lower_to_custom_call_config(
       ir_version=ir_version,
       unzip_debug_locations=unzip_debug_locations,
   )
+  # TODO(rdyro): Remove once TensorCore participates in mixed-MPMD cross-chip
+  # barriers.
+  if (
+      has_tc_func
+      and has_sc_func
+      and (
+          has_custom_barrier
+          or (has_communication and not skip_device_barrier)
+      )
+  ):
+    tc_has_communication = non_scs_has_custom_barrier = False
+    for op in module.body.operations:
+      if op.operation.name != "func.func":
+        continue
+      core_type = (
+          str(op.attributes["tpu.core_type"])
+          if "tpu.core_type" in op.attributes
+          else None
+      )
+      if core_type == _SC_SCALAR_CORE_TYPE:
+        continue
+      op_comm, op_barrier = tpu.private_has_communication(op.operation)
+      non_scs_has_custom_barrier |= op_barrier
+      if core_type not in _SC_CORE_TYPES:
+        tc_has_communication |= op_comm
+    if non_scs_has_custom_barrier:
+      raise NotImplementedError(
+          "get_barrier_semaphore() is only supported on SparseCore scalar"
+          " subcore in mixed TensorCore and SparseCore kernels. Call"
+          " get_barrier_semaphore() from a SparseCore scalar subcore"
+          " subkernel instead."
+      )
+    if tc_has_communication and not has_custom_barrier:
+      raise NotImplementedError(
+          "Cross-chip TensorCore communication in mixed TensorCore and"
+          " SparseCore kernels requires a SparseCore scalar subcore custom"
+          " barrier (get_barrier_semaphore()) unless"
+          " skip_device_barrier=True."
+      )
   active_core_count = (
       _get_active_sparsecore_count(module) if has_sc_func else None
   )
@@ -846,6 +911,13 @@ def _lowered_to_custom_call_config(
           "Tiling.SPARSE_CORE is not supported for kernels with TensorCore"
           " subkernels."
       )
+    # TODO(rdyro): Remove once XLA propagates scoped_memory_configs onto the
+    # outer async-start.
+    if has_tc_func and vmem_limit_bytes is not None:
+      raise NotImplementedError(
+          "vmem_limit_bytes= is not yet supported for mixed TensorCore and"
+          " SparseCore kernels."
+      )
     sparse_core_config = SparseCoreConfig(
         tiling=tiling if tiling is not None else Tiling.COMPACT,
         opt_level=opt_level,
@@ -882,6 +954,7 @@ def _lowered_to_custom_call_config(
       shape_invariant_numerics=shape_invariant_numerics,
       sparse_core_config=sparse_core_config,
       debug_locations=debug_locations,
+      is_mixed_tc_sc=has_tc_func and has_sc_func,
   )
 
 
@@ -1046,7 +1119,7 @@ def lowered_as_tpu_kernel(
     # We hardcode a specific version both here and below, since this path is
     # only used by some internal tests that don't need serialization, but we do
     # need a concrete version on the module.
-    current_ir_version = 22
+    current_ir_version = 24
     try:
       pipeline = PassManager.parse(
           "builtin.module(mosaic-serde{serialize=true"

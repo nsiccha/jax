@@ -32,7 +32,6 @@ from jax._src import config
 from jax._src import core
 from jax._src import dtypes
 from jax._src import hypothesis_test_util as htu
-from jax._src import linear_util as lu
 from jax._src import test_util as jtu
 from jax._src import flattree as ft
 from jax._src.interpreters import partial_eval as pe
@@ -68,12 +67,6 @@ def trace_to_jaxpr(f: Callable, *args: Any):
       api_util.debug_info("state_test", f, (0,) * len(args), {}),
   )
 
-
-def wrap_init(f: Callable, nr_args: int):
-  # wrapper for lu.wrap_init with debugging info
-  return lu.wrap_init(
-      f,
-      debug_info=api_util.debug_info("state_test", f, (0,) * nr_args, {}))
 
 _cond = lambda fn: lambda *args: jax.lax.cond(jnp.array(True), fn, fn, *args)
 
@@ -865,8 +858,10 @@ class StateDischargeTest(jtu.JaxTestCase):
       def g(x):
         y_ref[...] = x + 1.0
         return []
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(
-          wrap_init(g, 1), [core.typeof(x)])
+      dbg = api_util.debug_info("state_test", g, (0,), {})
+      jaxpr, _ = pe.trace_to_jaxpr_nocache(
+          g, ft.flatten_args(core.typeof(x)), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
       return core.call_p.bind(*consts, x, call_jaxpr=jaxpr)
 
     y_ref_aval = shaped_array_ref((), jnp.float32)
@@ -894,7 +889,7 @@ class IndexParam(NamedTuple):
 
 @hps.composite
 def index_params(draw):
-  ref_shape = draw(hnp.array_shapes(max_dims=4, max_side=7), label='ref_shape')
+  ref_shape = draw(hnp.array_shapes(max_dims=4, max_side=7))
   indexed_dims = draw(hps.lists(hps.booleans(),
                                 min_size=len(ref_shape),
                                 max_size=len(ref_shape)))
@@ -942,7 +937,7 @@ def maybe_tuple_insert(t: tuple[Any, ...], idx: int | None,
 
 @hps.composite
 def vmappable_index_params(draw, *, op_type: str):
-  axis_size = draw(hps.integers(min_value=1, max_value=7), label='axis_size')
+  axis_size = draw(hps.integers(min_value=1, max_value=7))
   index_param: IndexParam = draw(index_params())
   non_slice_idx_bdims = tuple(
       draw(hps.one_of(
@@ -998,7 +993,8 @@ class GetVmapParams(NamedTuple):
     )
 
 _float_elements = hps.floats(min_value=-100.0, max_value=100.0,
-                             allow_nan=False, allow_infinity=False)
+                             allow_nan=False, allow_infinity=False,
+                             width=32)
 
 @hps.composite
 def get_vmap_params(draw):
@@ -1592,8 +1588,10 @@ class StateControlFlowTest(jtu.JaxTestCase):
     def f(x):
       y_ref = jax.new_ref(jnp.zeros_like(x))
       g_ = partial(g, y_ref)
-      sub = lu.wrap_init(g_, debug_info=api_util.debug_info("f", g, (x,), {}))
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(sub, [core.typeof(x)])
+      dbg = api_util.debug_info("f", g, (x,), {})
+      jaxpr, _ = pe.trace_to_jaxpr_nocache(
+          g_, ft.flatten_args(core.typeof(x)), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
       return prim.bind(*consts, x, call_jaxpr=jaxpr)[0]
     out = f(4.)
     np.testing.assert_array_equal(out, jnp.exp(4.))
@@ -1800,6 +1798,23 @@ class StateControlFlowTest(jtu.JaxTestCase):
     expected_false = jnp.zeros(7).at[1:6].add(5.0)
     self.assertAllClose(f(True), expected_true)
     self.assertAllClose(f(False), expected_false)
+
+  def test_transformed_ref_in_while_loop_carry(self):
+    @jax.jit
+    def f(n, idx):
+      x_ref = jax.new_ref(jnp.zeros((4,), dtype=jnp.int32))
+      x_view = x_ref.at[indexing.Slice(idx, 2)]
+      def body(i, carry):
+        v, acc = carry
+        v[...] = v[...] + 1
+        return v, acc + i
+      with config.mutable_array_checks(False):
+        _, total = lax.fori_loop(0, n, body, (x_view, jnp.int32(0)))
+      return x_ref[...], total
+
+    out, total = f(jnp.int32(3), jnp.int32(1))
+    self.assertArraysEqual(out, jnp.array([0, 3, 3, 0], dtype=jnp.int32))
+    self.assertArraysEqual(total, jnp.int32(3))
 
   @parameterized.named_parameters(
       ("remat", jax.remat), ("cond", _cond), ("jit", jax.jit),

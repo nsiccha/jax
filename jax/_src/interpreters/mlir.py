@@ -365,7 +365,11 @@ def _ndarray_constant_handler(val: np.ndarray | np.generic,
     staged into the XLA Computation.
   """
   if val.dtype == dtypes.float0:
-    return _numpy_array_constant(np.zeros(val.shape, dtype=np.bool_))
+    if val.size == 0:
+      return _numpy_array_constant(np.zeros(val.shape, dtype=np.bool_))
+    return hlo.constant(ir.DenseElementsAttr.get_splat(
+        ir.RankedTensorType.get(val.shape, ir.IntegerType.get_signless(1)),
+        ir.BoolAttr.get(False)))
   elif 0 in val.strides and val.size > 0:
     zero_stride_axes, = np.where(np.equal(0, val.strides))
     other_axes, = np.where(np.not_equal(0, val.strides))
@@ -1059,6 +1063,7 @@ _platform_specific_lowerings: dict[str, dict[core.Primitive, LoweringRuleEntry]]
 _platform_specific_lowerings = collections.defaultdict(dict)
 
 collective_rules = core.collective_rules
+decompose_partition_rules = core.decompose_partition_rules
 
 def register_lowering(prim: core.Primitive, rule: LoweringRule,
                       platform: str | None = None,
@@ -2747,21 +2752,19 @@ def lower_fun(fun: Callable, multiple_results: bool = True) -> Callable:
 
 
 def partition_fun(fun: Callable, multiple_results: bool = True) -> Callable:
-  def rule(in_avals, out_avals, **params):
+  def f_partitioned(in_avals, out_avals, /, *args, **params):
     del in_avals, out_avals
-    def f_partitioned(*args):
-      from jax._src.interpreters import pxla  # pyrefly: ignore[missing-module-attribute]
-      f = fun if multiple_results else lambda *a, **kw: (fun(*a, **kw),)
-      jaxpr, _ = pe.trace_to_jaxpr(
-          partial(f, **params), ft.flatten_args(*map(core.typeof, args)),
-          api_util.debug_info("partition_fun", fun, args, {}))
-      if any(isinstance(e, core.InternalMutableArrayEffect)
-             for e in jaxpr.effects):
-        jaxpr = pxla._discharge_internal_refs(jaxpr)
-      out = pxla.partition_eval_jaxpr(jaxpr, jaxpr.consts, *args)
-      return out if multiple_results else out[0]
-    return f_partitioned
-  return rule
+    from jax._src.interpreters import pxla  # pyrefly: ignore[missing-module-attribute]
+    f = fun if multiple_results else lambda *a, **kw: (fun(*a, **kw),)
+    jaxpr, _ = pe.trace_to_jaxpr(
+        partial(f, **params), ft.flatten_args(*map(core.typeof, args)),
+        api_util.debug_info("partition_fun", fun, args, {}))
+    if any(isinstance(e, core.InternalMutableArrayEffect)
+           for e in jaxpr.effects):
+      jaxpr = pxla._discharge_internal_refs(jaxpr)
+    out = pxla.partition_eval_jaxpr(jaxpr, jaxpr.consts, *args)
+    return out if multiple_results else out[0]
+  return f_partitioned
 
 
 def _lower_jaxpr_to_fun_cached(

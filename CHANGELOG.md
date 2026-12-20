@@ -61,6 +61,12 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     and `throw`, it can be called on a traced error value, e.g. to handle an
     error inside of {func}`jax.jit`.
 * Breaking changes
+  * Removed the `jax_use_simplified_jaxpr_constants` configuration option (and
+    `JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS` environment variable). To embed all
+    closed-over constants instead of hoisting them as executable arguments
+    (formerly `jax_use_simplified_jaxpr_constants=False`), set
+    `jax_embedded_constants_max_bytes=-1`. See {ref}`constants-note` for
+    details.
   * JAX now requires ml_dtypes version 0.7.0 or newer.
 * Deprecations
   * Calling {func}`jax.numpy.dot` with `a.ndim >= 2` and `b.ndim > 2` is now
@@ -69,6 +75,16 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     {func}`jax.numpy.matmul` for batched matrix multiplication.
   * Passing `mode="full"` to {func}`jax.numpy.linalg.qr` is now deprecated in
     favor of `mode="reduced"` (following its removal in NumPy 2.6).
+  * Passing an incompatible `preferred_element_type` to {func}`jax.lax.dot`,
+    {func}`jax.lax.dot_general`, {func}`jax.lax.ragged_dot`,
+    {func}`jax.lax.ragged_dot_general`, or higher-level contractions such as
+    {func}`jax.numpy.matmul` and {func}`jax.numpy.einsum` (for example, an
+    integer `preferred_element_type` with floating-point inputs, a real
+    `preferred_element_type` with complex inputs, a complex
+    `preferred_element_type` with real inputs, or an unsigned integer
+    `preferred_element_type` with signed integer inputs) is now deprecated and
+    will raise a `TypeError` in a future release ({jax-issue}`#42951`,
+    {jax-issue}`#43455`).
 * Changes
   * Operations in {func}`jax.custom_vjp` backward rules now include their
     backward-rule source frames ahead of the forward call site.
@@ -95,6 +111,11 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     with `complex128`, or `float16` with `complex64`) still raise a
     {class}`~jax.dtypes.TypePromotionError`.
 * Bug fixes
+  * Fixed {func}`jax.numpy.linalg.eigh` and {func}`jax.lax.linalg.eigh` on TPU
+    for matrices larger than 256 rows: singular or trivial QDWH split points
+    are now retried with perturbed shifts instead of silently returning wrong
+    eigenvalues, and non-finite inputs now return `nan` instead of hanging
+    ({jax-issue}`#43429`).
   * {func}`jax.numpy.logspace` now broadcasts a non-scalar `base` against
     `start` and `stop` and expands it along `axis`, as NumPy does. Previously
     it returned the wrong shape or values, or raised an error.

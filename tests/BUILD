@@ -20,7 +20,6 @@ load(
     "jax_py_test",
     "jax_test_file_visibility",
     "py_deps",
-    "pytype_test",
 )
 
 licenses(["notice"])
@@ -106,9 +105,9 @@ jax_multiplatform_test(
     deps = [
         "//jax/_src:shard_map",
         "//jax/experimental:checkify",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
         "//jax/experimental:pallas_tpu_ops",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "numpy",
         "absl/testing",
@@ -507,7 +506,7 @@ jax_multiplatform_test(
     tags = ["multiaccelerator"],
     deps = [
         "//jax/experimental:compute_on",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -856,6 +855,10 @@ jax_multiplatform_test(
             "//tests/config:is_tsan": 5,
             "//conditions:default": 1,
         }),
+        "tpu": select({
+            "//tests/config:is_tsan": 4,
+            "//conditions:default": 1,
+        }),
     },
     deps = py_deps([
         "absl/testing",
@@ -951,8 +954,8 @@ jax_multiplatform_test(
         "//jax/_src/pallas/fuser:block_spec",
         "//jax/_src/pallas/mosaic:core",
         "//jax/_src/pallas/mosaic:lowering",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1139,7 +1142,10 @@ jax_multiplatform_test(
     },
     shard_count = {
         "cpu": 20,
-        "gpu": 20,
+        "gpu": if_oss(
+            40,
+            google_value = 20,
+        ),
         "tpu": 20,
     },
     deps = py_deps([
@@ -1219,6 +1225,7 @@ jax_py_test(
         "//jax/_src:internal_test_util",
         "//jax/_src:test_util",
         # "//jax/docs",
+        "//jax/executor",
         "//jax/pallas",
         "//jax/pallas:fuser",
         "//jax/pallas:mosaic_gpu",
@@ -1265,6 +1272,7 @@ jax_multiplatform_test(
     srcs = ["eigh_test.py"],
     backend_tags = {
         "cpu": ["nomsan"],  # Times out under msan.
+        "tpu": ["nomsan"],  # Times out under msan.
     },
     shard_count = 10,
     tags = [
@@ -1722,6 +1730,7 @@ jax_multiplatform_test(
     backend_variant_args = {
         "cpu": ["--jax_num_generated_cases=40"],
         "cpu_x32": ["--jax_num_generated_cases=40"],
+        "gpu_a100": ["--jax_num_generated_cases=40"],
     },
     shard_count = {
         "cpu": 50,
@@ -1948,9 +1957,10 @@ jax_py_test(
     ]),
 )
 
-pytype_test(
+jax_py_test(
     name = "typing_test",
     srcs = ["typing_test.py"],
+    type_checking = True,
     deps = [
         "//jax",
         "//jax/_src:test_util",
@@ -2033,8 +2043,8 @@ jax_multiplatform_test(
         "//jax/_src:cache_key",
         "//jax/_src:compiler",
         "//jax/_src:custom_partitioning",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps("absl/testing"),
 )
 

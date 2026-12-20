@@ -25,9 +25,8 @@ load(
     "proto_library",
     "py_binary",
     "py_deps",
+    "py_library",
     "py_test",
-    "pytype_library",
-    "pytype_strict_library",
     "xla_python_packages",
 )
 load(
@@ -53,7 +52,7 @@ package_group(
     packages = xla_python_packages,
 )
 
-pytype_strict_library(
+py_library(
     name = "jaxlib",
     data = [":ffi_headers"],
     deps = [
@@ -105,7 +104,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_library(
+py_library(
     name = "jaxlib_files",
     srcs = [
         "cpu_sparse.py",
@@ -354,10 +353,7 @@ nanobind_pywrap_extension(
 py_test(
     name = "weakref_lru_cache_test",
     srcs = ["weakref_lru_cache_test.py"],
-    deps = [
-        ":weakref_lru_cache",
-        ":xla_client",
-    ] + py_deps([
+    deps = [":weakref_lru_cache"] + py_deps([
         "absl/flags",
         "absl/logging",
         "absl/testing",
@@ -367,10 +363,7 @@ py_test(
 py_test(
     name = "weak_value_interner_test",
     srcs = ["weak_value_interner_test.py"],
-    deps = [
-        ":weakref_lru_cache",
-        "//jax/_src:util",
-    ] + py_deps([
+    deps = ["//jax/_src:util"] + py_deps([
         "absl/flags",
         "absl/logging",
         "absl/testing",
@@ -1245,6 +1238,7 @@ cc_library(
         "@xla//xla/pjrt/c_api_client:pjrt_c_api_client",
         "@xla//xla/python:bytes_dtype",
         "@xla//xla/python:nb_absl_flat_hash_map",
+        "@xla//xla/python:nb_absl_flat_hash_set",
         "@xla//xla/python:nb_absl_inlined_vector",
         "@xla//xla/python:nb_absl_span",
         "@xla//xla/python:nb_helpers",
@@ -1737,7 +1731,7 @@ cc_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "xla_client",
     srcs = ["xla_client.py"],
     visibility = [":xla_python"],

@@ -20,18 +20,18 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import lax
+from jax import pallas as pl
 from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax._src import hypothesis_test_util as htu
 from jax._src.lib import xla_version
 from jax._src.pallas import pallas_test_util as ptu
-from jax.experimental import pallas as pl
 from jax.experimental.mosaic.dialects import tpu
 import jax.numpy as jnp
 import numpy as np
 
 if sys.platform != "win32":
-  from jax.experimental.pallas import tpu as pltpu
+  from jax.pallas import tpu as pltpu
 else:
   pltpu = None
 
@@ -841,6 +841,83 @@ class OpsTest(ptu.PallasTPUTest):
     )(x, idx)
     expected = np.take_along_axis(x, idx, axis=axis)
     np.testing.assert_array_equal(actual, expected)
+
+  @parameterized.named_parameters(
+      ("outer_3d_f16", (3, 8, 128), (0,), jnp.float16, None),
+      ("sublane_f32", (8, 128), (0,), jnp.float32, 5),
+      ("partial_sublane_u16", (10, 128), (0,), jnp.uint16, 6),
+      ("partial_lane_i8", (8, 37), (1,), jnp.int8, 4),
+      ("unaligned_lane_f32", (9, 300), (1,), jnp.float32, 4),
+      ("unaligned_both_bf16", (35, 300), (0, 1), jnp.bfloat16, 6),
+      ("all_dims_3d_f8e5m2", (3, 35, 300), (0, 1, 2), jnp.float8_e5m2, 6),
+      ("bool_unaligned_both", (19, 260), (0, 1), jnp.bool_, 5),
+      ("1d_unaligned_f16", (300,), (0,), jnp.float16, 6),
+      ("1d_unaligned_f8b11", (4150,), (0,), jnp.float8_e4m3b11fnuz, 5),
+  )
+  def test_rev(self, shape, dims, dtype, min_gen):
+    if min_gen is not None and not jtu.is_device_tpu_at_least(version=min_gen):
+      self.skipTest(f"Requires TPUv{min_gen}+")
+    if dtype == jnp.float16 and not jtu.is_libtpu_at_least("0.0.55"):
+      self.skipTest("float16 requires libtpu >= 0.0.55")
+
+    def kernel(x_ref, out_ref):
+      out_ref[...] = lax.rev(x_ref[...], dims)
+
+    raw = (np.arange(math.prod(shape), dtype=np.int32) % 29).reshape(shape)
+    x = (raw < 13) if dtype == jnp.bool_ else raw.astype(dtype)
+    out = self.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct(shape, dtype))(x)
+    self.assertEqual(out.dtype, dtype)
+    np.testing.assert_array_equal(out, np.flip(x, axis=dims))
+
+  def test_rev_special_bits(self):
+    if not jtu.is_device_tpu_at_least(version=6):
+      self.skipTest("Requires TPUv6+")
+
+    def check(bits, dtype):
+      def kernel(x_ref, out_ref):
+        out_ref[...] = lax.rev(x_ref[...], (0, 1))
+
+      x = np.resize(bits, (16, 128)).view(dtype)
+      out = self.pallas_call(
+          kernel, out_shape=jax.ShapeDtypeStruct(x.shape, dtype))(x)
+      np.testing.assert_array_equal(
+          np.asarray(out).view(bits.dtype), np.flip(x.view(bits.dtype), (0, 1)))
+
+    check(np.array([0, 0x80000000, 1, 0x7F800000, 0xFF800000, 0x7FC00001,
+                    0x7F800005], np.uint32), jnp.float32)
+    check(np.array([0, 0x8000, 1, 0x7F80, 0xFF80, 0x7FC1, 0x7F85], np.uint16),
+          jnp.bfloat16)
+    if jtu.is_libtpu_at_least("0.0.55"):
+      check(np.array([0, 0x8000, 1, 0x7C00, 0xFC00, 0x7E01, 0x7C05], np.uint16),
+            jnp.float16)
+
+  def test_rev_unsupported(self):
+    if self.INTERPRET or not jtu.is_device_tpu_at_least(4):
+      self.skipTest("Requires non-interpret TPUv4+.")
+
+    def run_rev(x, dims):
+      def kernel(x_ref, out_ref):
+        out_ref[...] = lax.rev(x_ref[...], dims)
+
+      return self.pallas_call(
+          kernel, out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype))(x)
+
+    with self.assertRaisesRegex(NotImplementedError, "lax.rev"):
+      run_rev(jnp.zeros((8, 128), dtype=jnp.int4), (1,))
+    if jax.config.x64_enabled:
+      with self.assertRaisesRegex(NotImplementedError, "lax.rev"):
+        run_rev(jnp.zeros((8, 128), dtype=jnp.int64), (1,))
+    if not jtu.is_device_tpu_at_least(6):
+      with self.assertRaisesRegex(NotImplementedError, "requires TPU v6"):
+        run_rev(jnp.zeros((16, 128), dtype=jnp.bfloat16), (1,))
+      with self.assertRaisesRegex(NotImplementedError, "requires TPU v6"):
+        run_rev(jnp.zeros((16, 128), dtype=jnp.float16), (1,))
+    if not jtu.is_device_tpu_at_least(5):
+      with self.assertRaisesRegex(NotImplementedError, "requires TPU v5"):
+        run_rev(jnp.zeros((8, 128), dtype=jnp.float32), (0,))
+      with self.assertRaisesRegex(NotImplementedError, "requires TPU v5"):
+        run_rev(jnp.zeros((128,), dtype=jnp.int8), (0,))
 
   @parameterized.product(dtype=[jnp.float32, jnp.bfloat16])
   def test_float_div(self, dtype):
@@ -1924,6 +2001,33 @@ class OpsTest(ptu.PallasTPUTest):
     result = self.pallas_call(kernel, out_shape=x)(x)
     np.testing.assert_array_equal(result, x)
 
+  @parameterized.parameters(
+      (jnp.float32, "VMEM"),
+      (jnp.bfloat16, "VMEM"),
+      (jnp.float32, "SMEM"),
+  )
+  def test_neg(self, dtype, memory_space):
+    memory_space = getattr(pltpu, memory_space)
+    x = np.array(
+        [0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, np.nan, -np.nan], dtype=dtype
+    )
+    if memory_space == pltpu.VMEM:
+      x = np.tile(x, (8, 16))
+
+    def kernel(x_ref, o_ref):
+      if memory_space == pltpu.VMEM:
+        o_ref[...] = -x_ref[...]
+      else:
+        for i in range(x.size):
+          o_ref[i] = -x_ref[i]
+
+    spec = pl.BlockSpec(memory_space=memory_space)
+    out = self.pallas_call(
+        kernel, out_shape=x, in_specs=[spec], out_specs=spec
+    )(x)
+    uint = np.dtype(f"uint{8 * x.dtype.itemsize}")
+    self.assertArraysEqual(np.asarray(out).view(uint), (-x).view(uint))
+
 
 class ConvTest(ptu.PallasTPUTest):
 
@@ -2563,6 +2667,23 @@ class ConvTest(ptu.PallasTPUTest):
     )(x, y)
     np.testing.assert_array_equal(lo_got, x * y)
     np.testing.assert_array_equal(hi_got, jax.lax.mulhi(x, y))
+
+  def test_mul_out_dtype(self):
+    x = jnp.arange(8 * 128, dtype=jnp.bfloat16).reshape(8, 128)
+    y = jnp.full((8, 128), 3.5, dtype=jnp.bfloat16)
+
+    def kernel(x_ref, y_ref, out_ref, lit_out_ref):
+      out_ref[...] = jax.lax.mul(
+          x_ref[...], y_ref[...], out_dtype=jnp.float32
+      )
+      lit_out_ref[...] = jax.lax.mul(x_ref[...], 3.5, out_dtype=jnp.float32)
+
+    out_spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    got, got_lit = self.pallas_call(
+        kernel, out_shape=(out_spec, out_spec)
+    )(x, y)
+    self.assertArraysEqual(got, jax.lax.mul(x, y, out_dtype=jnp.float32))
+    self.assertArraysEqual(got_lit, jax.lax.mul(x, 3.5, out_dtype=jnp.float32))
 
 
 if __name__ == "__main__":

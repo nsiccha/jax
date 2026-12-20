@@ -13,6 +13,9 @@
 # limitations under the License.
 
 import functools
+from jax import pallas as pl
+from jax.pallas import tpu as pltpu
+from jax.pallas import tpu_sc as plsc
 import json
 import re
 from absl.testing import absltest
@@ -22,9 +25,6 @@ from jax import lax
 from jax._src import shard_map
 from jax._src import test_util as jtu
 from jax.experimental import mesh_utils
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
-from jax.experimental.pallas import tpu_sc as plsc
 import jax.numpy as jnp
 import numpy as np
 
@@ -686,6 +686,9 @@ class PallasCallRemoteDMATest(parameterized.TestCase):
     )(x)
     np.testing.assert_allclose(y, x + 1)
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_remote_dma(self):
     """Tests select_ref with async_remote_copy for a collective permute."""
     num_refs = 4
@@ -751,6 +754,9 @@ class PallasCallRemoteDMATest(parameterized.TestCase):
     expected = jnp.concatenate([x[8 * num_refs :], x[: 8 * num_refs]])
     np.testing.assert_array_equal(y, expected)
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_smem_index_remote_dma(self):
     """Tests select_ref with an SMEM scalar index and async_remote_copy."""
 

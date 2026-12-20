@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from functools import partial
+import gc
 import itertools as it
 import math
 import operator as op
@@ -44,7 +45,7 @@ from jax._src.ad_checkpoint import saved_residuals
 from jax._src.mesh import AxisType, get_abstract_mesh, empty_concrete_mesh
 from jax._src.interpreters import partial_eval as pe
 from jax._src.interpreters.remat import remat_transform
-from jax._src import linear_util as lu
+from jax._src import flattree as ft
 from jax._src import tree_util
 from jax.custom_derivatives import SymbolicZero
 import jax.numpy as jnp
@@ -1040,6 +1041,36 @@ class ShardMapTest(jtu.JaxTestCase):
     jtu.check_grads(g, args, 2, ['fwd'])
     jtu.check_grads(jax.jit(g), args, 2, ['fwd'])
 
+  @jtu.thread_unsafe_test()  # toggles process-global GC
+  def test_grad_lowering_independent_of_gc(self):
+    # https://github.com/jax-ml/jax/issues/43435
+    mesh = jtu.create_mesh((2,), 'x')
+
+    def lowered_text(collect):
+      def body(x, w):
+        m = jax.lax.stop_gradient(jnp.exp(x))
+        cycle = [m * w]
+        cycle.append(cycle)  # dead eqn kept alive until the gc runs
+        del cycle
+        if collect:
+          gc.collect()
+        return jnp.tanh(jnp.sin(w)) + m * w
+      f = shard_map(body, mesh=mesh, in_specs=P('x'), out_specs=P('x'))
+      g = jax.jit(jax.grad(lambda x, w: f(x, w).sum(), argnums=(0, 1)))
+      s = jax.ShapeDtypeStruct((8,), jnp.float32)
+      return g.lower(s, s).as_text()
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+      without_gc = lowered_text(False)
+      with_gc = lowered_text(True)
+    finally:
+      if was_enabled:
+        gc.enable()
+    self.assertEqual(without_gc, with_gc)
+
   def test_linearize_basic(self):
     mesh = jtu.create_mesh((2, 2), ('x', 'y'))
     g = shard_map(lambda x: jnp.sin(jnp.cos(x)), mesh=mesh,
@@ -1665,6 +1696,65 @@ class ShardMapTest(jtu.JaxTestCase):
         ' shard_map'):
       shard_map(lambda x, y: (x, y), mesh=abstract_mesh, in_specs=P('x'),
                 out_specs=P('x'))(arr, arr_mesh2)
+
+  @jtu.with_explicit_mesh((4,), 'p')
+  def test_use_abstract_mesh_reshape_jit(self, mesh):
+    inner = Mesh(mesh.devices.reshape(2, 2), ('x', 'y'),
+                 (AxisType.Explicit, AxisType.Explicit))
+    x = jax.device_put(np.arange(4, dtype=np.float32), P('p'))
+    spec = P(('x', 'y'))
+
+    def body(v):
+      return lax.psum(v, 'y')
+
+    @jax.jit
+    def f(x):
+      with jax.use_abstract_mesh(inner.abstract_mesh):
+        x = jax.reshard(x, NamedSharding(inner, spec))
+        y = jax.shard_map(body, out_specs=spec)(x)
+      return jax.reshard(y, P('p'))
+
+    out = f(x)
+    self.assertArraysEqual(out, np.array([1., 1., 5., 5.], dtype=np.float32))
+    self.assertEqual(out.sharding, NamedSharding(mesh, P('p')))
+
+  @jtu.with_explicit_mesh((4,), 'p')
+  def test_use_abstract_mesh_reshape_grad(self, mesh):
+    inner = Mesh(mesh.devices.reshape(2, 2), ('x', 'y'),
+                 (AxisType.Explicit, AxisType.Explicit))
+    x = jax.device_put(np.arange(4, dtype=np.float32), P('p'))
+    spec = P(('x', 'y'))
+
+    def body(v):
+      return lax.psum(v, 'y')
+
+    @jax.jit
+    def f(x):
+      with jax.use_abstract_mesh(inner.abstract_mesh):
+        x = jax.reshard(x, NamedSharding(inner, spec))
+        y = jax.shard_map(body, mesh=inner.abstract_mesh, out_specs=spec)(x)
+      return jnp.sum(jax.reshard(y, P('p')) ** 2)
+
+    g = jax.grad(f)(x)
+    self.assertArraysEqual(g, np.array([4., 4., 20., 20.], dtype=np.float32))
+    self.assertEqual(g.sharding, NamedSharding(mesh, P('p')))
+
+  @jtu.with_explicit_mesh((4,), 'p')
+  def test_use_abstract_mesh_reshape_eager(self, mesh):
+    inner = Mesh(mesh.devices.reshape(2, 2), ('x', 'y'),
+                 (AxisType.Explicit, AxisType.Explicit))
+    x = jax.device_put(np.arange(4, dtype=np.float32), P('p'))
+    spec = P(('x', 'y'))
+
+    def body(v):
+      return lax.psum(v, 'y')
+
+    with jax.use_abstract_mesh(inner.abstract_mesh):
+      x = jax.reshard(x, NamedSharding(inner, spec))
+      y = jax.shard_map(body, out_specs=spec)(x)
+    out = jax.reshard(y, P('p'))
+    self.assertArraysEqual(out, np.array([1., 1., 5., 5.], dtype=np.float32))
+    self.assertEqual(out.sharding, NamedSharding(mesh, P('p')))
 
   @parameterized.parameters([True, False])
   @jtu.run_on_devices('cpu', 'gpu', 'tpu')
@@ -2301,10 +2391,11 @@ class ShardMapTest(jtu.JaxTestCase):
 
   def test_rewrite_process_call(self):
     def f(x):
-      sub = lu.wrap_init(
-        lambda x: [2. * x],
-        debug_info=api_util.debug_info("test", lambda x: [2. * x], (x,), {}))
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(sub, [core.typeof(x)])
+      sub = lambda x: [2. * x]
+      dbg = api_util.debug_info("test", sub, (x,), {})
+      jaxpr, _ = pe.trace_to_jaxpr_nocache(
+          sub, ft.flatten_args(core.typeof(x)), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
       return core.call_p.bind(*consts, x, call_jaxpr=jaxpr)[0] * x
 
     mesh = jtu.create_mesh((4,), ('x',))
@@ -2321,10 +2412,10 @@ class ShardMapTest(jtu.JaxTestCase):
     @jax.jit
     @partial(shard_map, mesh=mesh, in_specs=(P('x'),), out_specs=P('x'))
     def f(x):
-      sub = lu.wrap_init(
-        lambda: [2. * x],
-        debug_info=api_util.debug_info("test", lambda: [2. * x], (), {}))
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(sub, [])
+      sub = lambda: [2. * x]
+      dbg = api_util.debug_info("test", sub, (), {})
+      jaxpr, _ = pe.trace_to_jaxpr_nocache(sub, ft.flatten_args(), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
       return core.call_p.bind(*consts, call_jaxpr=jaxpr)[0] * x
 
     x = jnp.arange(4.)

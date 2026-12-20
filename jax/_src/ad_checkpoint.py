@@ -780,15 +780,12 @@ def _transpose_jaxpr(jaxpr: core.Jaxpr, specs, in_avals, out_zeros):
 
 def remat_vmap(axis_data, args, dims, *, jaxpr, prevent_cse, **params):
   assert not jaxpr.constvars
-  jaxpr_batched_, out_batched = batching.batch_jaxpr_axes(
-      jaxpr, axis_data, dims,
-      [batching.zero_if_mapped] * len(jaxpr.outvars))
+  jaxpr_batched_, out_dims = batching.batch_jaxpr2(jaxpr, axis_data, dims)
   jaxpr_batched, consts = jaxpr_batched_, jaxpr_batched_.consts
   if consts:
     jaxpr_batched = pe.convert_constvars_jaxpr(jaxpr_batched)
   if isinstance(prevent_cse, tuple):
     prevent_cse = (False,) * len(consts) + prevent_cse
-  out_dims = [0 if b else None for b in out_batched]
   return remat_p.bind(*consts, *args, jaxpr=jaxpr_batched,
                       prevent_cse=prevent_cse, **params), out_dims
 batching.fancy_primitive_batchers[remat_p] = remat_vmap
@@ -852,32 +849,30 @@ def _remat_lowering(
   ctx.set_tokens_out(tokens_out)
   return outs
 
-def _remat_partition_rule(in_avals, out_avals, *, jaxpr, prevent_cse,
+def _remat_partition_rule(in_avals, out_avals, *args, jaxpr, prevent_cse,
                           differentiated, policy):
   del out_avals
-  def partition(*args):
-    cse = ((prevent_cse,) * len(args)
-           if isinstance(prevent_cse, bool) else prevent_cse)
-    new_cse = prevent_cse
-    if differentiated and any(cse):
-      _, barred_avals = partition_list(cse, in_avals)
-      other, barred = partition_list(cse, args)
-      barrier = pxla.partition_fun(lax_internal.optimization_barrier_p.bind)
-      barred = barrier(barred_avals, barred_avals)(*barred)
-      args = merge_lists(cse, other, barred)
-      new_cse = False
-    new_jaxpr = pxla.partition_jaxpr(jaxpr)
-    if consts := new_jaxpr.consts:
-      new_jaxpr = pe.convert_constvars_jaxpr(new_jaxpr)
-      if isinstance(new_cse, tuple):
-        new_cse = (False,) * len(consts) + new_cse
-    return remat_p.bind(
-        *consts, *args, jaxpr=new_jaxpr, prevent_cse=new_cse,
-        differentiated=differentiated, policy=policy)
-  return partition
+  cse = ((prevent_cse,) * len(args)
+         if isinstance(prevent_cse, bool) else prevent_cse)
+  new_cse = prevent_cse
+  if differentiated and any(cse):
+    _, barred_avals = partition_list(cse, in_avals)
+    other, barred = partition_list(cse, args)
+    barrier = pxla.partition_fun(lax_internal.optimization_barrier_p.bind)
+    barred = barrier(barred_avals, barred_avals, *barred)
+    args = tuple(merge_lists(cse, other, barred))
+    new_cse = False
+  new_jaxpr = pxla.partition_jaxpr(jaxpr)
+  if consts := new_jaxpr.consts:
+    new_jaxpr = pe.convert_constvars_jaxpr(new_jaxpr)
+    if isinstance(new_cse, tuple):
+      new_cse = (False,) * len(consts) + new_cse
+  return remat_p.bind(
+      *consts, *args, jaxpr=new_jaxpr, prevent_cse=new_cse,
+      differentiated=differentiated, policy=policy)
 
 mlir.register_lowering(remat_p, _remat_lowering)
-core.collective_rules[remat_p] = _remat_partition_rule
+core.decompose_partition_rules[remat_p] = _remat_partition_rule
 
 
 def _remat_is_high(*_, jaxpr, **__) -> bool:
@@ -958,8 +953,7 @@ def name_jvp(primals, tangents, *, name):
 ad.primitive_jvps[name_p] = name_jvp
 
 mlir.register_lowering(name_p, lambda ctx, x, *, name: [x])
-core.collective_rules[name_p] = (
-    lambda *_, **__: core.PartitioningRule())
+core.noop_partition_primitives.add(name_p)
 
 def name_batcher(args, dims, *, name):
   (x,), (d,) = args, dims
@@ -1066,14 +1060,6 @@ def _read_snapshot(r):
 def dce(traced, policy, snaps=None, pin_refs=None):
   jaxpr_, attached = pe.separate_consts(traced.jaxpr)
   consts = [*attached, *traced._consts]
-  if snaps is not None:
-    non_in = {v for c, v in zip(consts, jaxpr_.invars[:len(consts)])
-              if isinstance(v.aval, AbstractRef) and id(c) not in snaps}
-    if non_in and any(isinstance(e, (WriteEffect, AccumEffect)) and
-                      e.input in non_in for e in jaxpr_.effects):
-      raise NotImplementedError(
-          "a custom derivative rule inside `jax.remat` writes to a closed-over "
-          "Ref that is not used in the primal computation")
   in_fwd = pe._jaxpr_forwarding(jaxpr_)
   for f, v in zip(in_fwd, jaxpr_.outvars):
     if f is None and isinstance(v.aval, AbstractRef):
@@ -1091,14 +1077,24 @@ def dce(traced, policy, snaps=None, pin_refs=None):
   keep_res, keep_primals = split_list(keep, [len(consts)])
   snap = [snaps is not None and isinstance(v.aval, AbstractRef)
           and not v.aval.kind.reread for v in jaxpr_.invars]
+  if snaps is not None and (non_in := {
+      v for c, v in zip(consts, jaxpr_.invars[:len(consts)])
+      if isinstance(v.aval, AbstractRef) and id(c) not in snaps}):
+    if (any(u and s and v in non_in
+            for u, s, v in zip(used, snap, jaxpr_.invars)) or
+        any(isinstance(e, (WriteEffect, AccumEffect)) and e.input in non_in
+            for e in jaxpr_.effects)):
+      raise NotImplementedError(
+          "a custom derivative rule inside `jax.remat` uses a closed-over Ref "
+          "that is not used in the primal computation; pass it as an argument "
+          "(or use `reread=True` if unmutated)")
   snap_avals = tuple(jaxpr_.invars[i].aval if snap[i] else None
                      for i, u in enumerate(used) if u)
   both = frozenset(kept_idx[i] for i, (u, s) in enumerate(zip(used, snap))
                    if u and s and i in fwds)
   def pack(i, r):
     if not (used[i] and snap[i]) or snaps is None: return r
-    s = _read_snapshot(r) if (s := snaps.get(id(r))) is None else s
-    return (s, r) if i in fwds else s
+    return (snaps[id(r)], r) if i in fwds else snaps[id(r)]
   res = [pack(i, r) for i, (r, k) in enumerate(zip(consts, keep_res)) if k]
   pin_res = ((True,) * len(res) if pin_refs is None else tuple(
       not isinstance(typeof(r), AbstractRef) or id(r) in pin_refs
@@ -1253,10 +1249,8 @@ class RematTraced(HiPrim):
             for o, nz in zip(outs, out_nzs)]
 
   def batch(self, axis_data, args, dims):
-    jaxpr_batched, out_batched = batching.batch_jaxpr_axes(
-        self.jaxpr, axis_data, dims,
-        [batching.zero_if_mapped] * len(self.jaxpr.outvars))
-    out_dims = [0 if b else None for b in out_batched]
+    jaxpr_batched, out_dims = batching.batch_jaxpr2(
+        self.jaxpr, axis_data, dims)
     return RematTraced(jaxpr_batched, self.policy,
                        self.prevent_cse)(*args), out_dims
 

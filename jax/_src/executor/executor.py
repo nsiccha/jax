@@ -26,7 +26,6 @@ from jax._src import core
 from jax._src import dispatch
 from jax._src import dtypes
 from jax._src import flattree as ft
-from jax._src import linear_util as lu
 from jax._src import mesh as mesh_lib
 from jax._src import sharding_impls
 from jax._src import tree_util
@@ -404,10 +403,23 @@ def _ptx_kernel_abstract_eval(
     block_dim: tuple[int, int, int],
     shmem_bytes: int,
 ) -> tuple[list[Any], set[Any]]:
-  del slice_specs, kernel_name, ptx, grid_dim, block_dim, shmem_bytes
+  del slice_specs, kernel_name, ptx, shmem_bytes
   for b in buffers:
     if not _is_buffer_aval(b):
       raise TypeError(f"ptx_kernel expects AbstractRef arguments, got {b}")
+  if len(written) != len(buffers):
+    raise ValueError(
+        f"ptx_kernel written length ({len(written)}) must match number of"
+        f" buffers ({len(buffers)})"
+    )
+  if len(grid_dim) != 3:
+    raise ValueError(
+        f"ptx_kernel grid_dim must have length 3, got {len(grid_dim)}"
+    )
+  if len(block_dim) != 3:
+    raise ValueError(
+        f"ptx_kernel block_dim must have length 3, got {len(block_dim)}"
+    )
   effs = {WriteEffect(i) if w else ReadEffect(i) for i, w in enumerate(written)}
   return [], effs | {thunk_effect}
 
@@ -539,13 +551,10 @@ def _call_jax_abstract_eval(
       else core.ShapedArray(s[1], s[2])
       for s, ref_flag in zip(slice_specs, is_ref)
   ]
-  flat_avals, in_tree = jax.tree.flatten(in_fn_avals)
   dbg = jax.api_util.debug_info("thunky_call_jax", fn, in_fn_avals, {})
-  flat_fn, _ = jax.api_util.flatten_fun_nokwargs(
-      lu.wrap_init(fn, debug_info=dbg), in_tree
+  closed_jaxpr, _ = pe.trace_to_jaxpr_nocache(
+      fn, ft.flatten_args(*in_fn_avals), dbg
   )
-  jaxpr, out_avals, consts = pe.trace_to_jaxpr_dynamic(flat_fn, flat_avals)
-  closed_jaxpr = jaxpr.with_consts(consts)
   var_to_idx = {v: i for i, v in enumerate(closed_jaxpr.invars)}
   effs: set[Any] = {thunk_effect}
   for eff in closed_jaxpr.effects:
@@ -576,17 +585,16 @@ def call_jax(fn: Any, *args: Any) -> Any:
       else core.ShapedArray(s[1], s[2])
       for s, ref_flag in zip(slice_specs, is_ref)
   ]
-  _, in_tree = jax.tree.flatten(in_fn_avals)
   dbg = jax.api_util.debug_info("thunky_call_jax", fn, in_fn_avals, {})
-  flat_fn, out_tree_thunk = jax.api_util.flatten_fun_nokwargs(
-      lu.wrap_init(fn, debug_info=dbg), in_tree
+  _, out_avals_ft = pe.trace_to_jaxpr_nocache(
+      fn, ft.flatten_args(*in_fn_avals), dbg
   )
-  _, out_avals, _ = pe.trace_to_jaxpr_dynamic(flat_fn, in_fn_avals)
   out_refs = [
-      core.empty_ref(core.ShapedArray(a.shape, a.dtype)) for a in out_avals
+      core.empty_ref(core.ShapedArray(a.shape, a.dtype)) for a in out_avals_ft
   ]
   out_specs = tuple(
-      (0, tuple(int(d) for d in a.shape), np.dtype(a.dtype)) for a in out_avals
+      (0, tuple(int(d) for d in a.shape), np.dtype(a.dtype))
+      for a in out_avals_ft
   )
   num_in = len(args)
 
@@ -594,7 +602,7 @@ def call_jax(fn: Any, *args: Any) -> Any:
     in_args = all_args[:num_in]
     out_ref_args = all_args[num_in:]
     res = fn(*in_args)
-    flat_res, _ = jax.tree.flatten(res)
+    flat_res = ft.flatten(res)
     for out_r, val in zip(out_ref_args, flat_res):
       out_r[...] = val
 
@@ -605,17 +613,18 @@ def call_jax(fn: Any, *args: Any) -> Any:
       is_ref=is_ref + tuple(True for _ in out_refs),
       fn=_fn_with_out_refs,
   )
-  out_tree = out_tree_thunk()
-  if not out_avals:
+  if not out_refs:
     return None
-  return jax.tree.unflatten(out_tree, out_refs)
+  return out_avals_ft.update(out_refs).unflatten()
 
 
-# --- call_thunky_p (Nested @thunky.jit Splicing Primitive) ---
+# --- call_executor_p (Nested @executor.jit Splicing Primitive) ---
 
-call_thunky_p = core.Primitive("thunky.call_thunky_nested")
-call_thunky_p.multiple_results = True
-call_thunky_p.def_impl(functools.partial(dispatch.apply_primitive, call_thunky_p))
+call_executor_p = core.Primitive("thunky.call_thunky_nested")
+call_executor_p.multiple_results = True
+call_executor_p.def_impl(
+    functools.partial(dispatch.apply_primitive, call_executor_p)
+)
 
 
 def _call_thunky_nested_abstract_eval(
@@ -645,7 +654,7 @@ def _call_thunky_nested_abstract_eval(
   return [], effs
 
 
-call_thunky_p.def_effectful_abstract_eval(_call_thunky_nested_abstract_eval)
+call_executor_p.def_effectful_abstract_eval(_call_thunky_nested_abstract_eval)
 
 
 # --- cond (Conditional Thunk Primitive) ---
@@ -717,13 +726,9 @@ cond_p.def_effectful_abstract_eval(_cond_abstract_eval)
 def _trace_zero_arg_fn(
     fn: Callable[[], None], name: str
 ) -> tuple[core.Jaxpr, list[Any]]:
-  _, in_tree = jax.tree.flatten(())
   dbg = jax.api_util.debug_info(name, fn, (), {})
-  flat_fn, _ = jax.api_util.flatten_fun_nokwargs(
-      lu.wrap_init(fn, debug_info=dbg), in_tree
-  )
-  jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(flat_fn, [])
-  return jaxpr, consts
+  jaxpr, _ = pe.trace_to_jaxpr_nocache(fn, ft.flatten_args(), dbg)
+  return pe.separate_consts(jaxpr)
 
 
 def switch(
@@ -983,6 +988,20 @@ all_gather_p = core.Primitive("thunky.all_gather")
 all_gather_p.multiple_results = True
 
 
+def _collective_group_size(
+    op_name: str, replica_groups: tuple[tuple[int, ...], ...]
+) -> int:
+  if not replica_groups or not replica_groups[0]:
+    raise ValueError(f"{op_name} requires non-empty replica_groups")
+  group_size = len(replica_groups[0])
+  if any(len(g) != group_size for g in replica_groups):
+    raise ValueError(
+        f"{op_name} requires uniform replica group sizes, got"
+        f" {[len(g) for g in replica_groups]}"
+    )
+  return group_size
+
+
 def _all_gather_abstract_eval(
     src: AbstractRef,
     dst: AbstractRef,
@@ -991,7 +1010,6 @@ def _all_gather_abstract_eval(
     dst_spec: SliceSpec,
     replica_groups: tuple[tuple[int, ...], ...],
 ) -> tuple[list[Any], set[Any]]:
-  del replica_groups
   if not _is_buffer_aval(src) or not _is_buffer_aval(dst):
     raise TypeError(
         f"all_gather expects AbstractRef arguments, got {src}, {dst}"
@@ -999,6 +1017,14 @@ def _all_gather_abstract_eval(
   if src_spec[2] != dst_spec[2]:
     raise ValueError(
         f"all_gather dtype mismatch: {src_spec[2]} vs {dst_spec[2]}"
+    )
+  group_size = _collective_group_size("all_gather", replica_groups)
+  src_nbytes = _spec_nbytes(src_spec)
+  dst_nbytes = _spec_nbytes(dst_spec)
+  if dst_nbytes != src_nbytes * group_size:
+    raise ValueError(
+        f"all_gather dst buffer size ({dst_nbytes} bytes) must equal src"
+        f" buffer size ({src_nbytes} bytes) * group_size ({group_size})"
     )
   return [], {ReadEffect(0), WriteEffect(1)}
 
@@ -1039,7 +1065,7 @@ def _reduce_scatter_abstract_eval(
     reduction_kind: str,
     replica_groups: tuple[tuple[int, ...], ...],
 ) -> tuple[list[Any], set[Any]]:
-  del reduction_kind, replica_groups
+  del reduction_kind
   if not _is_buffer_aval(src) or not _is_buffer_aval(dst):
     raise TypeError(
         f"reduce_scatter expects AbstractRef arguments, got {src}, {dst}"
@@ -1047,6 +1073,14 @@ def _reduce_scatter_abstract_eval(
   if src_spec[2] != dst_spec[2]:
     raise ValueError(
         f"reduce_scatter dtype mismatch: {src_spec[2]} vs {dst_spec[2]}"
+    )
+  group_size = _collective_group_size("reduce_scatter", replica_groups)
+  src_nbytes = _spec_nbytes(src_spec)
+  dst_nbytes = _spec_nbytes(dst_spec)
+  if src_nbytes != dst_nbytes * group_size:
+    raise ValueError(
+        f"reduce_scatter src buffer size ({src_nbytes} bytes) must equal dst"
+        f" buffer size ({dst_nbytes} bytes) * group_size ({group_size})"
     )
   return [], {ReadEffect(0), WriteEffect(1)}
 
@@ -1565,7 +1599,7 @@ def _lower_call_thunky_nested(
   ]
   callee_module = jaxpr_to_mlir(closed_jaxpr, ctx=ctx)
   splice_thunk_module(target_block, callee_module, in_vals)
-_thunky_mlir_rules[call_thunky_p] = _lower_call_thunky_nested
+_thunky_mlir_rules[call_executor_p] = _lower_call_thunky_nested
 
 
 def _emit_sliced_ref_ir(
@@ -2056,7 +2090,7 @@ def _collect_constant_bytes(op: ir.Operation) -> list[bytes]:
   return result
 
 
-@state_discharge.register_discharge_rule(call_thunky_p)
+@state_discharge.register_discharge_rule(call_executor_p)
 def _call_thunky_discharge_rule(
     ctx: state_discharge.DischargeContext,
     *args: Any,
@@ -2209,7 +2243,7 @@ def jit(
         unique_refs.append(base_ref)
       arg_to_unique_idx.append(ref_id_to_idx[rid])
     slice_specs = tuple(p[1] for p in pairs)
-    call_thunky_p.bind(
+    call_executor_p.bind(
         *unique_refs,
         arg_to_unique_idx=tuple(arg_to_unique_idx),
         slice_specs=slice_specs,

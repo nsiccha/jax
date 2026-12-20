@@ -36,22 +36,22 @@ archive_override(
 bazel_dep(name = "rules_ml_toolchain")
 archive_override(
     module_name = "rules_ml_toolchain",
-    integrity = "sha256-mvOGxZ6hJKM3WnWYprAA6cXybpcFqlw4Fuwg7kFeCwQ=",
-    strip_prefix = "rules_ml_toolchain-fa6c84e46e47b7eb5cf2d922ae1aeced9bf29702",
-    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/fa6c84e46e47b7eb5cf2d922ae1aeced9bf29702.tar.gz"],
+    integrity = "sha256-VuIdIxMiIjt8o9XWVUYUCScNI0/hkLEOXmKreEQOiKs=",
+    strip_prefix = "rules_ml_toolchain-32f682250b7dec0dcce6fcfcd1b945f07cee9cb2",
+    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/32f682250b7dec0dcce6fcfcd1b945f07cee9cb2.tar.gz"],
 )
 
 bazel_dep(name = "xla")
 archive_override(
     module_name = "xla",
-    integrity = "sha256-f3MjnjksKd5jv8462Ds/qd1CNKSh6tUdPCLDRJUZ4u4=",
+    integrity = "sha256-UPGizll7QcZDW1pRNM7sLeRxK88o28WTLing9ZoA9q0=",
     patch_strip = 1,
     patches = [
         # Applies //third_party:stablehlo/zeta_negative_q.patch to StableHLO.
         "//third_party:xla/stablehlo_zeta_negative_q.patch",
     ],
-    strip_prefix = "xla-62a972914be620dfb298191f8b5e170bb7478bb9",
-    urls = ["https://github.com/openxla/xla/archive/62a972914be620dfb298191f8b5e170bb7478bb9.tar.gz"],
+    strip_prefix = "xla-bf6a09fe06401a6a263619aaed4b37d522e0f766",
+    urls = ["https://github.com/openxla/xla/archive/bf6a09fe06401a6a263619aaed4b37d522e0f766.tar.gz"],
 )
 
 # flatbuffers transitively depends on aspect_rules_esbuild 0.21.0, which is incompatible with Bazel 9.

@@ -26,10 +26,10 @@ import jax
 from jax import lax
 from jax import numpy as jnp
 from jax import jvp, linearize, vjp, jit, make_jaxpr
-from jax.api_util import flatten_fun_nokwargs, debug_info
+from jax.api_util import debug_info
 from jax._src import config
 from jax._src import core
-from jax._src import linear_util as lu
+from jax._src import flattree as ft
 from jax._src import util
 from jax._src import test_util as jtu
 from jax._src.core import ShapedArray
@@ -45,12 +45,13 @@ def call(f, *args):
 
 @util.curry
 def core_call(f, *args):
-  args, in_tree = jax.tree.flatten(args)
+  args_ft = ft.flatten_args(*args)
   dbg = debug_info("core_call_test", f, args, {})
-  f, out_tree = flatten_fun_nokwargs(lu.wrap_init(f, debug_info=dbg), in_tree)
-  jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(f, [core.typeof(x) for x in args])
-  out = core.eval_jaxpr_p.bind(*consts, *args, call_jaxpr=jaxpr)
-  return jax.tree.unflatten(out_tree(), out)
+  jaxpr, out_avals = pe.trace_to_jaxpr_nocache(
+      f, args_ft.map(core.typeof), dbg)
+  jaxpr, consts = pe.separate_consts(jaxpr)
+  out = core.eval_jaxpr_p.bind(*consts, *args_ft, call_jaxpr=jaxpr)
+  return out_avals.update(out).unflatten()
 
 def simple_fun(x, y):
   return jnp.sin(x * y)
@@ -380,13 +381,12 @@ class CoreTest(jtu.JaxTestCase):
         x1, x2 = c
         return (2 * x1, 2 * x2), None
       (x1, x2), _ = jax.lax.scan(body, (x, x), None, length=1)
-      return [x2]
+      return ft.flatten_list([x2])
 
     aval = core.ShapedArray((), jnp.dtype('int32'))
     pval = pe.PartialVal.unknown(aval)
-    jaxpr, _, _ = pe.trace_to_jaxpr_nounits(
-        lu.wrap_init(f, debug_info=debug_info("test", f, (0,), {})),
-        [pval], False)
+    jaxpr, _, _ = pe.trace_to_jaxpr_nounits_2(
+        f, [pval], False, debug_info=debug_info("test", f, (0,), {}))
     dropvar, b = jaxpr.eqns[0].outvars
     self.assertEqual(dropvar.aval, aval)
 

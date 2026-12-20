@@ -2415,8 +2415,8 @@ def _random_gamma_abstract_eval(key_aval, a_aval, *, log_space, out_sharding):
         f'random_gamma leading shape of a {a_aval.shape} must match key shape'
         f' {key_aval.shape}.')
   out_sharding = canonicalize_sharding(out_sharding, 'random_gamma')
-  sharding = prng.resolve_random_sharding(
-      random_gamma_p, _random_gamma_sharding_rule,
+  sharding = lax.lax_utils.call_sharding_rule(
+      random_gamma_p, _random_gamma_sharding_rule, None, None,
       key_aval, a_aval, out_sharding=out_sharding)
   vma = core.standard_vma_rule('random_gamma', key_aval, a_aval)
   return a_aval.update(
@@ -2482,15 +2482,12 @@ def _random_gamma_decomp(key_aval, a_aval, out_aval, *, log_space):
 
 
 def _random_gamma_partition_rule(
-    in_avals, out_avals, *, log_space, out_sharding):
-  del out_sharding
+    in_avals, out_avals, key, a, *, log_space, out_sharding):
   key_aval, a_aval = in_avals
   out_aval, = out_avals
   decomp = _random_gamma_decomp(key_aval, a_aval, out_aval, log_space=log_space)
-  f = mlir.partition_fun(decomp, multiple_results=False)(in_avals, out_avals)
-  def fn(key, a):
-    return f(prng.random_unwrap_p.bind(key), a)
-  return fn
+  f = mlir.partition_fun(decomp, multiple_results=False)
+  return f(in_avals, out_avals, prng.random_unwrap_p.bind(key), a)
 
 
 def _random_gamma_lowering(ctx, key, a, *, log_space, out_sharding):
@@ -2509,7 +2506,7 @@ def _random_gamma_lowering(ctx, key, a, *, log_space, out_sharding):
 
 
 mlir.register_lowering(random_gamma_p, _random_gamma_lowering)
-core.collective_rules[random_gamma_p] = _random_gamma_partition_rule
+core.decompose_partition_rules[random_gamma_p] = _random_gamma_partition_rule
 batching.fancy_primitive_batchers[random_gamma_p] = _gamma_batching_rule
 
 def gamma(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
@@ -2955,10 +2952,10 @@ def _random_poisson_abstract_eval(key_aval, lam_aval, *, dtype, out_sharding):
   if not dtypes.issubdtype(dtype, np.integer):
     raise ValueError(f'random_poisson requires an integer dtype, got {dtype}.')
   out_sharding = canonicalize_sharding(out_sharding, 'poisson')
-  sharding = prng.resolve_random_sharding(
+  sharding = lax.lax_utils.call_sharding_rule(
       _random_poisson_p,
       partial(_random_gamma_sharding_rule, name='random_poisson'),
-      key_aval, lam_aval, out_sharding=out_sharding)
+      None, None, key_aval, lam_aval, out_sharding=out_sharding)
   vma = core.standard_vma_rule('random_poisson', key_aval, lam_aval)
   return core.ShapedArray(
       lam_aval.shape, dtype, sharding=sharding,
@@ -3014,15 +3011,12 @@ def _random_poisson_decomp(key_aval, lam_aval, out_aval, *, dtype):
 
 
 def _random_poisson_partition_rule(
-    in_avals, out_avals, *, dtype, out_sharding):
-  del out_sharding
+    in_avals, out_avals, key, lam, *, dtype, out_sharding):
   key_aval, lam_aval = in_avals
   out_aval, = out_avals
   decomp = _random_poisson_decomp(key_aval, lam_aval, out_aval, dtype=dtype)
-  f = mlir.partition_fun(decomp, multiple_results=False)(in_avals, out_avals)
-  def fn(key, lam):
-    return f(prng.random_unwrap_p.bind(key), lam)
-  return fn
+  f = mlir.partition_fun(decomp, multiple_results=False)
+  return f(in_avals, out_avals, prng.random_unwrap_p.bind(key), lam)
 
 
 def _random_poisson_lowering(ctx, key, lam, *, dtype, out_sharding):
@@ -3041,8 +3035,7 @@ def _random_poisson_lowering(ctx, key, lam, *, dtype, out_sharding):
 
 
 mlir.register_lowering(_random_poisson_p, _random_poisson_lowering)
-core.collective_rules[_random_poisson_p] = (
-    _random_poisson_partition_rule)
+core.decompose_partition_rules[_random_poisson_p] = _random_poisson_partition_rule
 batching.fancy_primitive_batchers[_random_poisson_p] = _poisson_batching_rule
 
 

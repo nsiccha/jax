@@ -32,6 +32,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/attributes.h"
 #include "absl/base/call_once.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
@@ -182,6 +183,11 @@ namespace se = ::stream_executor;
 // Emitted host function that fills/builds the kernel spec but does not launch.
 using MosaicHostFunc = void(MosaicKernelSpec*, void**);
 using KernelHash = std::array<uint64_t, 4>;
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI void InvokeHostFunc(
+    const MosaicHostFunc* host_func, MosaicKernelSpec* cfg, void** buffers) {
+  host_func(cfg, buffers);
+}
 
 // Returns the latest PTX ISA version supported by both LLVM and the underlying
 // PTX compiler.
@@ -1393,19 +1399,16 @@ absl::StatusOr<xla::gpu::GpuCliqueKey> GetCliqueKey(
       xla::CollectiveOpGroupMode::COLLECTIVE_OP_GROUP_MODE_FLATTENED_ID);
 }
 
-// Returns device groups for a collective operation. Device groups used by
-// XLA to decide if collective communicator can be safely split from one of
-// the existing clique. Passing incorrect device groups can lead to deadlocks
+// Returns device groups for a collective operation. Device groups are used by
+// XLA to decide if a collective communicator can be safely split from one of
+// the existing cliques. Passing incorrect device groups can lead to deadlocks
 // or wasted resources from allocating duplicate communicators.
 std::vector<std::vector<xla::GlobalDeviceId>> GetCliqueDeviceGroups(
-    absl::Span<const int64_t> replica_ids) {
-  std::vector<std::vector<xla::GlobalDeviceId>> device_groups(1);
-  device_groups[0].resize(replica_ids.size());
-  for (int32_t i = 0; i < replica_ids.size(); ++i) {
-    device_groups[0][i] = xla::GlobalDeviceId(replica_ids[i]);
-  }
-
-  return device_groups;
+    const xla::gpu::GpuCliqueKey& clique_key) {
+  std::vector<xla::GlobalDeviceId> group(clique_key.devices().begin(),
+                                         clique_key.devices().end());
+  absl::c_sort(group);
+  return {std::move(group)};
 }
 
 struct PtrFormatter {
@@ -1527,7 +1530,7 @@ absl::Status MosaicGpuPrepare(
       xla::gpu::GpuCliqueKey clique_key,
       GetCliqueKey(*collective_params, resources->xla_replica_ids));
   std::vector<std::vector<xla::GlobalDeviceId>> device_groups =
-      GetCliqueDeviceGroups(resources->xla_replica_ids);
+      GetCliqueDeviceGroups(clique_key);
   const bool use_barrier_semaphores = resources->collective_id.has_value();
   xla::gpu::CollectiveCliqueRequests::CliqueRequirements requirements;
   requirements.barrier_reqs =
@@ -1910,7 +1913,7 @@ BuildKernelSpec(const xla::gpu::CollectiveParams* collective_params,
   TF_RET_CHECK(kernel->host_func != nullptr)
       << "build_kernel_spec is null";
   MosaicKernelSpec cfg;
-  kernel->host_func(&cfg, buffer_ptrs.data());
+  InvokeHostFunc(kernel->host_func, &cfg, buffer_ptrs.data());
   return std::make_pair(std::move(cfg), comm);
 }
 
@@ -2124,7 +2127,7 @@ void MosaicGpuLaunch(void* kernel, CUfunction function, void* stream,
                      void** buffers, int device_ordinal) {
   auto* k = reinterpret_cast<CompiledKernel*>(kernel);
   MosaicKernelSpec cfg;
-  k->host_func(&cfg, buffers);
+  InvokeHostFunc(k->host_func, &cfg, buffers);
   absl::Status launch_status = MosaicGpuLaunchKernel(
       function, reinterpret_cast<CUstream>(stream), &cfg, *k, device_ordinal);
   if (!launch_status.ok()) {
