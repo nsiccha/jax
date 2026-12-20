@@ -1,5 +1,5 @@
 diff --git a/stablehlo/transforms/ChloLegalizeToStablehlo.cpp b/stablehlo/transforms/ChloLegalizeToStablehlo.cpp
-index 8c4df7c425..aacf3ff500 100644
+index 8c4df7c425..cb2247612e 100644
 --- a/stablehlo/transforms/ChloLegalizeToStablehlo.cpp
 +++ b/stablehlo/transforms/ChloLegalizeToStablehlo.cpp
 @@ -1702,8 +1702,10 @@ static Value getConstantLikeSmallestFiniteValue(OpBuilder& b, Location loc,
@@ -35,7 +35,7 @@ index 8c4df7c425..aacf3ff500 100644
        rewriter, loc,
        CompareOp::create(
            rewriter, loc, absQNegPower,
-@@ -1814,6 +1812,55 @@ static Value materializeZeta(OpBuilder& rewriter, Location loc,
+@@ -1814,6 +1812,58 @@ static Value materializeZeta(OpBuilder& rewriter, Location loc,
                          getConstantLikeSmallestFiniteValue(rewriter, loc, acc)),
            ComparisonDirection::LT),
        powerSum, accurateResult);
@@ -78,8 +78,11 @@ index 8c4df7c425..aacf3ff500 100644
 +      rewriter, loc, x, SelectOp::create(rewriter, loc, qLtZero, qFrac, q));
 +  Value sign = SelectOp::create(rewriter, loc, xIsEven, oneLikeX,
 +                                NegOp::create(rewriter, loc, oneLikeX));
-+  Value zetaOneMinusQFrac = materializeZetaEulerMaclaurin(
-+      rewriter, loc, x, SubtractOp::create(rewriter, loc, one, qFrac));
++  // Equal to 1 - qFrac, but exact: qFrac is rounded if q is close to 0.
++  Value oneMinusQFrac =
++      SubtractOp::create(rewriter, loc, CeilOp::create(rewriter, loc, q), q);
++  Value zetaOneMinusQFrac =
++      materializeZetaEulerMaclaurin(rewriter, loc, x, oneMinusQFrac);
 +  Value zetaOneMinusQ = materializeZetaEulerMaclaurin(
 +      rewriter, loc, x, SubtractOp::create(rewriter, loc, one, q));
 +  Value shifted = SubtractOp::create(
@@ -91,7 +94,7 @@ index 8c4df7c425..aacf3ff500 100644
  
    // Function is not defined for x < 1.
    Value nan = getConstantLike(rewriter, loc,
-@@ -1824,8 +1871,6 @@ static Value materializeZeta(OpBuilder& rewriter, Location loc,
+@@ -1824,8 +1874,6 @@ static Value materializeZeta(OpBuilder& rewriter, Location loc,
        nan, output);
  
    // For q <= 0, x must be an integer.
@@ -100,7 +103,7 @@ index 8c4df7c425..aacf3ff500 100644
    Value xNotInt =
        CompareOp::create(rewriter, loc, x, FloorOp::create(rewriter, loc, x),
                          ComparisonDirection::NE);
-@@ -1840,13 +1885,6 @@ static Value materializeZeta(OpBuilder& rewriter, Location loc,
+@@ -1840,13 +1888,6 @@ static Value materializeZeta(OpBuilder& rewriter, Location loc,
        CompareOp::create(rewriter, loc, q, FloorOp::create(rewriter, loc, q),
                          ComparisonDirection::EQ);
    Value atPole = AndOp::create(rewriter, loc, qLeZero, qIsInt);
