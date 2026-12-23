@@ -930,6 +930,37 @@ class CheckifyTransformTests(jtu.JaxTestCase):
     f_vjp.with_refs(ref)(1.)
     self.assertAllClose(ref[...], jnp.zeros(10).at[3].set(1.))
 
+  @parameterized.named_parameters(("ref", True), ("value", False))
+  def test_custom_gradient_with_accums_new_error_effect(self, use_ref):
+    # the rule closes over an array and its function adds an error effect, so
+    # both the error values and the consts precede the rule's own arguments
+    c = jnp.arange(10.) + 1.
+
+    @partial(jax.custom_gradient,
+             with_accums=ad.RefAccum if use_ref else ad.ValAccum)
+    def f(x):
+      checkify.check(x[1] < 100., "x[1] is too big")
+      def rule(g, x_acc):
+        if use_ref:
+          x_acc.ref[3] += g * c[3]
+        else:
+          x_acc.accum(jnp.zeros(10).at[3].set(g * c[3]))
+      return (x * c)[3], rule
+
+    def g(x):
+      checkify.check(x[0] < 100., "x[0] is too big")
+      return f(x)
+
+    expected = jnp.zeros(10).at[3].set(4.)
+    out, f_vjp = jax.vjp(lambda x: checkify.checkify(g)(x)[1], jnp.arange(10.))
+    self.assertAllClose(out, 12., check_dtypes=False)
+    if use_ref:
+      ref = jax.new_ref(jnp.zeros(10))
+      f_vjp.with_refs(ref)(1.)
+      self.assertAllClose(ref[...], expected)
+    else:
+      self.assertAllClose(f_vjp(1.)[0], expected)
+
   def test_custom_vjp_closing_over_array(self):
     # the staged custom_vjp_call gets a const, which fwd and bwd rules skip
     c = jnp.arange(3.) + 1.

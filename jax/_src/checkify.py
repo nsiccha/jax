@@ -1168,6 +1168,30 @@ def lift_jvp(num_errs: int, num_consts: int, jvp_jaxpr_fun: lu.WrappedFun,
     return [*primal_errs, *out_primals, *tangent_errs, *out_tangents]
   return lu.wrap_init(jvp, debug_info=jvp_jaxpr_fun.debug_info)
 
+def _split_res_and_drop_error_cts(out_trees, args):
+  """Splits a bwd rule's inputs, without the leading error values' cotangents."""
+  out_tree, res_tree, _ = out_trees()
+  res, cts_out = split_list(args, [res_tree.num_leaves])
+  return res, cts_out[len(cts_out) - out_tree.num_leaves:]
+
+@lu.transformation2
+def _drop_error_cts(f, out_trees, *args):
+  res, cts_out = _split_res_and_drop_error_cts(out_trees, args)
+  return f(*res, *cts_out)
+
+class _DropErrorCtsBwdWithAccums(ad.CustomBwdWithAccums):
+  def __init__(self, bwd, out_trees):
+    self.bwd, self.out_trees = bwd, out_trees
+
+  def call_with_accums(self, res, cts_out, accums):
+    res, cts_out = _split_res_and_drop_error_cts(
+        self.out_trees, [*res, *cts_out])
+    return self.bwd.call_with_accums(res, cts_out, accums)
+
+  def __call__(self, *args):
+    res, cts_out = _split_res_and_drop_error_cts(self.out_trees, args)
+    return self.bwd(*res, *cts_out)
+
 def custom_vjp_call_rule(ctx: CheckifyContext, in_err, enabled_errors, *in_vals,
                          call_jaxpr: core.Jaxpr, fwd_jaxpr_thunk, num_consts,
                          bwd: lu.WrappedFun, out_trees, symbolic_zeros: bool):
@@ -1206,15 +1230,14 @@ def custom_vjp_call_rule(ctx: CheckifyContext, in_err, enabled_errors, *in_vals,
   # the error values and the consts get zero cotangents
   zero_cts = tuple(ad.Zero(core.typeof(x).to_ct_aval())
                    for x in [*err_vals, *in_vals[:num_consts]])
-  def bwd_with_errs(*args):
-    # the bwd rule doesn't expect cotangents for the error values
-    out_tree, res_tree, _ = out_trees()
-    res, cts_out = split_list(args, [res_tree.num_leaves])
-    cts_out = cts_out[len(cts_out) - out_tree.num_leaves:]
-    # flat bwd returns a (cts, logs) pair
-    cts_in, logs = bwd.call_wrapped(*res, *cts_out)
-    return (*zero_cts, *cts_in), logs
-  bwd_ = lu.wrap_init(bwd_with_errs, debug_info=bwd.debug_info)
+  # the bwd rule doesn't expect cotangents for the error values
+  if not bwd.transforms and isinstance(bwd.f, ad.CustomBwdWithAccums):
+    # keep passing the gradient accumulators to a rule that takes them
+    bwd_ = lu.wrap_init(_DropErrorCtsBwdWithAccums(bwd.f, out_trees),
+                        debug_info=bwd.debug_info)
+  else:
+    bwd_ = _drop_error_cts(bwd, out_trees)
+  bwd_ = custom_derivatives.prepend_input_cts(bwd_, zero_cts)
   checkified_fwd_wrapped, fwd_out_tree = flatten_fun_output(checkified_fwd_wrapped)
   all_outs = custom_derivatives.custom_vjp_call_p.bind(
       *err_vals, *in_vals, out_trees=out_trees_, symbolic_zeros=symbolic_zeros,
