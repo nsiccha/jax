@@ -397,13 +397,15 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
           + osp_special.zeta(x, v + math.ceil(-v))
           for v in q.astype(np.float64).tolist()
       ])
-      self.assertAllClose(lsp_special.zeta(dtype(x), q), expected.astype(dtype),
-                          rtol=rtol)
       # polygamma(n, q) = (-1)^(n + 1) n! zeta(n + 1, q)
-      self.assertAllClose(
-          lsp_special.polygamma(x - 1, q),
-          ((-1) ** x * math.factorial(x - 1) * expected).astype(dtype),
-          rtol=rtol)
+      expected_polygamma = (-1) ** x * math.factorial(x - 1) * expected
+      # zeta(3, -1e-17) is about -1e51, which is -inf in float32.
+      with np.errstate(over='ignore'):
+        expected = expected.astype(dtype)
+        expected_polygamma = expected_polygamma.astype(dtype)
+      self.assertAllClose(lsp_special.zeta(dtype(x), q), expected, rtol=rtol)
+      self.assertAllClose(lsp_special.polygamma(x - 1, q), expected_polygamma,
+                          rtol=rtol)
     grad = jax.vmap(jax.grad(lsp_special.digamma))(q)
     self.assertAllClose(grad, lsp_special.polygamma(1, q), rtol=rtol)
 
