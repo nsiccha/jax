@@ -40,6 +40,7 @@ from jax._src import pjit
 from jax._src import random as jax_random
 from jax._src import source_info_util
 from jax._src import state
+from jax._src import tpu_custom_call
 from jax._src import traceback_util
 from jax._src import tree_util
 from jax._src import util
@@ -53,7 +54,6 @@ from jax._src.lax import ann
 from jax._src.lax import control_flow
 from jax._src.lax import lax as lax_internal
 from jax._src.lax.control_flow import BranchesPlatforms
-from jax._src.lib import xla_version
 from jax._src.lib import jax_mlir_ext
 from jax._src.lib import xla_client
 from jax._src.lib.mlir import ir
@@ -228,6 +228,7 @@ class LoweringContext:
   needs_layout_passes: bool = False
   fuse_transposed_lhs_in_matmul: bool = False
   core_axis_names: tuple[Hashable, ...] = ()
+  ir_version: int | None = None
 
   replace = dataclasses.replace
 
@@ -322,6 +323,7 @@ class PipelinedLoweringContext(LoweringContext):
       fuse_transposed_lhs_in_matmul: bool,
       lowering_cache: dict[PallasLoweringCacheKey, func.FuncOp],
       dynamic_shape_env: LoweringDynamicShapeEnv | None = None,
+      ir_version: int | None = None,
   ):
     arg_block_shapes = [
         *mgm.scalar_prefetch_block_shapes,
@@ -355,6 +357,7 @@ class PipelinedLoweringContext(LoweringContext):
         lowering_cache=lowering_cache,
         dynamic_shape_env=dynamic_shape_env,
         core_axis_names=core_axis_names,
+        ir_version=ir_version,
     )
 
 
@@ -374,6 +377,7 @@ class UnpipelinedLoweringContext(LoweringContext):
       needs_layout_passes: bool = False,
       mesh_indices: Sequence[ir.Value] = (),
       fuse_transposed_lhs_in_matmul: bool = False,
+      ir_version: int | None = None,
   ):
     mesh_size = tuple(mesh_shape[i][1] for i in range(len(mesh_shape)))
     mesh_names = tuple(mesh_shape[i][0] for i in range(len(mesh_shape)))
@@ -405,6 +409,7 @@ class UnpipelinedLoweringContext(LoweringContext):
         fuse_transposed_lhs_in_matmul=fuse_transposed_lhs_in_matmul,
         lowering_cache=lowering_cache,
         core_axis_names=mesh_names,
+        ir_version=ir_version,
     )
 
 
@@ -424,6 +429,7 @@ class PallasLoweringCacheKey:
   block_shapes: tuple[tuple[int | pallas_core.Squeezed, ...] | None, ...]
   grid_arity: int
   forward_compatible: bool = False
+  ir_version: int | None = None
   needs_layout_passes: bool = False
   fuse_transposed_lhs_in_matmul: bool = False
   grid_sizes: tuple[int, ...] = ()
@@ -823,7 +829,6 @@ class MosaicGridMapping:
     )
     if dimension_semantics is None:
       dimension_semantics = ("arbitrary",) * len(user_grid)
-    # pyrefly: ignore[redefinition]
     dimension_semantics: tuple[str, ...] = tuple(
         _canonicalize_dimension_semantic(s) for s in dimension_semantics
     )
@@ -1202,6 +1207,7 @@ def lower_jaxpr_into_pipelined_module(
     )
 
   cache = lowering_context.module_context.pallas_lowering_cache
+  ir_version = tpu_custom_call.get_ir_version(lowering_context)
   sym_tab = ir.SymbolTable(module.operation)
 
   def ctx_factory(jaxpr_indices):
@@ -1215,6 +1221,7 @@ def lower_jaxpr_into_pipelined_module(
         fuse_transposed_lhs_in_matmul=fuse_transposed_lhs_in_matmul,
         lowering_cache=cache,
         dynamic_shape_env=_mosaic_lowering_dynamic_shape_env,
+        ir_version=ir_version,
     )
 
   with ir.InsertionPoint(module.body):
@@ -1275,6 +1282,7 @@ def lower_jaxpr_into_pipelined_module(
             backend=backend,
             lowering_cache=cache,
             dynamic_shape_env=_mosaic_lowering_dynamic_shape_env,
+            ir_version=ir_version,
         )
       assert mlir_func.verify(), mlir_func
       block_shape = list(pallas_core._get_block_shape(bm.block_shape))
@@ -1810,6 +1818,7 @@ def lower_jaxpr_into_unpipelined_module(
     )
   sym_tab = ir.SymbolTable(module.operation)
   cache = lowering_context.module_context.pallas_lowering_cache
+  ir_version = tpu_custom_call.get_ir_version(lowering_context)
   mesh_shape, dimension_semantics = _get_mesh_shape_and_semantics(pallas_mesh)
   num_grid = len(mesh_shape)
   mesh_index_types = [jax_core.ShapedArray((), jnp.int32)] * len(mesh_shape)
@@ -1831,6 +1840,7 @@ def lower_jaxpr_into_unpipelined_module(
         mesh_indices=mesh_indices,
         fuse_transposed_lhs_in_matmul=fuse_transposed_lhs_in_matmul,
         lowering_cache=cache,
+        ir_version=ir_version,
     )
 
   with ir.InsertionPoint(module.body):
@@ -1911,6 +1921,7 @@ def lower_jaxpr_to_transform_func(
     dynamic_shape_replacement_fn: DynamicShapeReplacementFn,
     lowering_cache: dict[PallasLoweringCacheKey, func.FuncOp],
     dynamic_shape_env: LoweringDynamicShapeEnv | None = None,
+    ir_version: int | None = None,
 ) -> func.FuncOp:
   num_grid = len(mosaic_grid_mapping.grid_types)
   arg_types = [
@@ -1942,6 +1953,7 @@ def lower_jaxpr_to_transform_func(
         dynamic_shape_replacement_fn=dynamic_shape_replacement_fn,
         lowering_cache=lowering_cache,
         dynamic_shape_env=dynamic_shape_env,
+        ir_version=ir_version,
     )
     out = jaxpr_subcomp(lowering_context, jaxpr, *jaxpr_indices,
                         *scalar_prefetch)
@@ -2184,6 +2196,7 @@ def jaxpr_subcomp(
               block_shapes=block_shapes,
               grid_arity=grid_arity,
               forward_compatible=ctx.forward_compatible,
+              ir_version=ctx.ir_version,
               needs_layout_passes=ctx.needs_layout_passes,
               fuse_transposed_lhs_in_matmul=ctx.fuse_transposed_lhs_in_matmul,
               grid_sizes=ctx.grid_sizes,
@@ -2314,8 +2327,8 @@ def _get_lowering_rule(
   indexers_avals = tree_util.tree_unflatten(tree, ctx.avals_in[1:])
   # Call _load_lowering_rule (since it's more general)
   ref_aval, *_ = ctx.avals_in
-  args_flat, args_tree = tree_util.tree_flatten((ref, indexers, None, None))
-  avals_flat = tree_util.tree_leaves((ref_aval, indexers_avals, None, None))
+  args_flat, args_tree = tree_util.tree_flatten((ref, indexers, None))
+  avals_flat = tree_util.tree_leaves((ref_aval, indexers_avals, None))
   ctx = ctx.replace(
       avals_in=avals_flat,
       block_shapes=[ctx.block_shapes[0], *[None] * (len(avals_flat) - 1)],
@@ -2794,9 +2807,9 @@ def _canonicalize_transforms_to_indexer(
 
 
 @register_lowering_rule(primitives.load_p, ensure_mlir_values=False)
-def _load_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree, **_):
-  ref, transforms, mask, _ = args_tree.unflatten(args_flat)
-  ref_aval, transforms_avals, _, _ = args_tree.unflatten(ctx.avals_in)
+def _load_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree):
+  ref, transforms, mask = args_tree.unflatten(args_flat)
+  ref_aval, transforms_avals, _ = args_tree.unflatten(ctx.avals_in)
   prev_transforms, idx = _canonicalize_transforms_to_indexer(
       ref_aval, transforms, transforms_avals
   )
@@ -2903,10 +2916,8 @@ def _prng_key_load_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree
   We store these scalars in a bundle type called KeyScalarBundle, which has
   special case handling for functions that consume the key such as set_seed.
   """
-  ref, transforms, _, _ = args_tree.unflatten(args_flat)
-  ref_aval, transforms_avals, _, _ = args_tree.unflatten(
-      ctx.avals_in
-  )
+  ref, transforms, _ = args_tree.unflatten(args_flat)
+  ref_aval, transforms_avals, _ = args_tree.unflatten(ctx.avals_in)
   prev_transforms, idx = _canonicalize_transforms_to_indexer(
       ref_aval, transforms, transforms_avals
   )
@@ -2994,7 +3005,7 @@ def _maybe_cast_store_to_memref_type(
 
 @register_lowering_rule(primitives.swap_p, ensure_mlir_values=False)
 def _masked_swap_lowering_rule(
-    ctx: LoweringRuleContext, *args_flat, args_tree, **_
+    ctx: LoweringRuleContext, *args_flat, args_tree
 ):
   ref, transforms, val, mask = args_tree.unflatten(args_flat)
   ref_aval, transforms_avals, val_aval, mask_aval = args_tree.unflatten(
@@ -3377,16 +3388,11 @@ def _parse_dot_precision_attr(
     case lax.Precision.HIGHEST | lax.DotAlgorithmPreset.BF16_BF16_F32_X6:
       attr = "#tpu.contract_precision<fp32>"
     case lax.DotAlgorithmPreset.BF16_BF16_F32_X9:
-      # TODO(ivyzheng): Remove once jaxlib and libtpu versions are rolled up.
-      if (
-          ctx.forward_compatible
-          or xla_version < 97
-          or not ctx.is_libtpu_at_least("0.0.55")
-      ):
+      # TODO(ivyzheng): Remove once the libtpu version is rolled up.
+      if ctx.forward_compatible or not ctx.is_libtpu_at_least("0.0.55"):
         raise NotImplementedError(
             "BF16_BF16_F32_X9 dot precision is not supported in"
-            " forward-compatible mode and requires a newer jaxlib"
-            f" (xla_version >= 97, got {xla_version}) and libtpu >= 0.0.55."
+            " forward-compatible mode and requires libtpu >= 0.0.55."
         )
       attr = "#tpu.contract_precision<bf16x9>"
     case _:
@@ -4125,14 +4131,9 @@ def _reduce_index_helper(
     raise NotImplementedError("Only single axis reduction supported")
 
   axis = axes[0]
-  # Mosaic natively supports 1D inputs to tpu.reduce_index since XLA version
-  # 89. Older versions (and the forward compatible serialization format, which
-  # drops the reduced dimension) require reshaping the input to 2D first.
-  supports_1d = (
-      xla_version >= 89
-      and ctx.is_libtpu_at_least("0.0.54")
-      and not ctx.forward_compatible
-  )
+  # Older libtpu versions (and the forward compatible serialization format,
+  # which drops the reduced dimension) require reshaping 1D inputs to 2D first.
+  supports_1d = ctx.is_libtpu_at_least("0.0.54") and not ctx.forward_compatible
   is_1d = len(x_aval.shape) == 1
   reshape_1d = is_1d and not supports_1d
   if reshape_1d:
@@ -4191,8 +4192,9 @@ def _top_k_impl(operand, *, k: int, axis: int = -1, carried_idx=None):
   # Note: This iterative argmax implementation assumes the input has at least k
   # values distinct from -inf. If the input contains fewer than k values
   # distinct from -inf, all remaining elements will be tied at -inf after
-  # masking, which may cause repeated indices in the output. We keep this
-  # behavior to avoid adding expensive defensive masking logic.
+  # masking, which may cause repeated indices in the output. NaN handling is
+  # also unspecified in Pallas top_k. We keep this behavior to avoid adding
+  # expensive defensive masking logic.
   axis = axis % operand.ndim
   index_dtype = jnp.int16 if operand.dtype == jnp.bfloat16 else jnp.int32
   iota = lax.broadcasted_iota(index_dtype, operand.shape, axis)
@@ -4242,6 +4244,26 @@ def _top_k_lowering_rule(
     raise NotImplementedError(
         "is_stable=True is not supported in Pallas top_k. For efficiency, only"
         " is_stable=False is supported"
+    )
+
+  ir_version = ctx.lowering_context.ir_version
+  if (
+      hasattr(tpu, "top_k")
+      and (ir_version is None or ir_version >= 24)
+      and k >= 1
+  ):
+    x_val = _ensure_mlir_value(x, ctx.avals_in[0])
+    val_aval, idx_aval = ctx.avals_out
+    axis_norm = axis % len(ctx.avals_in[0].shape)
+    return list(
+        tpu.top_k(
+            ctx.aval_to_ir_type(val_aval),
+            ctx.aval_to_ir_type(idx_aval),
+            x_val,
+            axis=axis_norm,
+            largest=True,
+            is_stable=False,
+        )
     )
 
   return lower_fun(_top_k_impl)(ctx, x, k=k, axis=axis)

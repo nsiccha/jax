@@ -18,7 +18,6 @@ from __future__ import annotations
 import dataclasses
 import functools
 from typing import Any
-from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -1574,8 +1573,7 @@ class EmitPipelineImplicitIndicesDeprecationTest(jtu.JaxTestCase):
               [__file__],
           )
 
-  @jtu.thread_unsafe_test()  # mocking isn't thread-safe
-  def test_explicit_indices_flag_and_allowlist(self):
+  def test_explicit_indices_flag(self):
     def make_kernel(explicit_indices=None):
       @pl.kernel(
           out_type=jax.ShapeDtypeStruct((16, 128), jnp.float32),
@@ -1608,16 +1606,6 @@ class EmitPipelineImplicitIndicesDeprecationTest(jtu.JaxTestCase):
           'jax-pallas-tpu-emit-pipeline-indices', 'deprecated'
       ):
         make_kernel(explicit_indices=False)(x)
-
-      with mock.patch.object(
-          config, 'pallas_tpu_emit_pipeline_legacy_files', (__file__,)
-      ):
-        with self.assertNoWarnings():
-          make_kernel()(x)
-        with self.assertDeprecationWarnsOrRaises(
-            'jax-pallas-tpu-emit-pipeline-indices', 'deprecated'
-        ):
-          make_kernel(explicit_indices=False)(x)
 
 
 @jtu.with_config(jax_pallas_poison_buffers=True)
@@ -3166,8 +3154,8 @@ class PipelineHijaxTest(jtu.JaxTestCase):
 class PallasCallPipelineTransformedRefsTest(jtu.JaxTestCase):
 
   def setUp(self):
-    if not jtu.is_device_tpu_at_least(5):
-      self.skipTest('Only works with TPU v5')
+    if not jtu.is_device_tpu_at_least(4):
+      self.skipTest('Only works with TPU v4+')
     super().setUp()
 
   @parameterized.product(
@@ -3521,8 +3509,8 @@ class PallasCallPipelineTransformedRefsTest(jtu.JaxTestCase):
 class EmitPipelineVmapTest(jtu.JaxTestCase):
 
   def setUp(self):
-    if not jtu.is_device_tpu_at_least(5):
-      self.skipTest('Only works with TPU v5')
+    if not jtu.is_device_tpu_at_least(4):
+      self.skipTest('Only works with TPU v4+')
     super().setUp()
 
   def _run_basic_test(self, dynamic_grid, use_vmap, index_map_factory,
@@ -3879,9 +3867,6 @@ class EmitPipelineVmapTest(jtu.JaxTestCase):
 
   @parameterized.product(dynamic_grid=[True, False])
   def test_copy_pallas_call(self, dynamic_grid):
-    # TODO(rdyro): Add support for this, vmap of pallas_call with emit_pipeline.
-    self.skipTest('DMA slicing the 3D batched with a 2D unbatched slice is'
-                  ' not implemented.')
     x = jnp.arange(512)[None, :] * jnp.arange(16)[:, None]
     spec = pl.BlockSpec(x.shape, lambda: (0, 0))
 
@@ -3939,8 +3924,8 @@ class EmitPipelineVmapTest(jtu.JaxTestCase):
 class PallasCallPipelineNonFlatArgsTest(jtu.JaxTestCase):
 
   def setUp(self):
-    if not jtu.is_device_tpu_at_least(5):
-      self.skipTest('Only works with TPU v5 or newer.')
+    if not jtu.is_device_tpu_at_least(4):
+      self.skipTest('Only works with TPU v4 or newer.')
     super().setUp()
 
   @parameterized.product(

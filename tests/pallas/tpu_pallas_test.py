@@ -36,6 +36,7 @@ from jax import pallas as pl
 from jax._src import compilation_cache
 from jax._src import config
 from jax._src import core as jax_core
+from jax._src import deprecations
 from jax._src import flattree as ft
 from jax._src import shard_map
 from jax._src import state
@@ -69,25 +70,6 @@ P = jax.sharding.PartitionSpec
 partial = functools.partial
 
 _count_pjit_lowerings = jtu.count_events('pallas_mosaic_pjit_lowering')
-
-
-def only_passes_in_interpret(
-    unless_generation: int | None = None, *args, **kwargs
-):
-  def decorator(f, *args, **kwargs):
-    def wrapper(self, *args, **kwargs):
-      if self.INTERPRET or (
-          unless_generation is not None
-          and jtu.is_device_tpu_at_least(unless_generation)
-      ):
-        f(self, *args, **kwargs)
-      else:
-        with self.assertRaises(Exception):
-          f(self, *args, **kwargs)
-
-    return wrapper
-
-  return decorator
 
 
 def trace_to_jaxpr(f: Callable, *args: Any):
@@ -2030,6 +2012,8 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
   )
   def test_select_ref(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     num_refs = 4
     @partial(
         pl.pallas_call,
@@ -2056,6 +2040,8 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
   )
   def test_select_ref_smem_index(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     @partial(
         pl.pallas_call,
         in_specs=[
@@ -2082,6 +2068,8 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
   )
   def test_select_ref_nested(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     num_refs = 4
     @partial(
         pl.pallas_call,
@@ -2121,6 +2109,8 @@ class PallasCallDMATest(ptu.PallasTPUTest):
   )
   def test_select_ref_transformed(
       self, transform, mem_space=pltpu.HBM, cols=128):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     @partial(
         pl.pallas_call,
         in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)]
@@ -2143,6 +2133,8 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
   )
   def test_select_ref_nested_imbalanced(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     @partial(
         pl.pallas_call,
         in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)] * 2
@@ -2164,6 +2156,8 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
   )
   def test_select_ref_dst(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     num_refs = 4
 
     @jax.jit
@@ -5410,10 +5404,11 @@ class MiscellaneousTest(ptu.PallasTPUTest):
     def kernel(x_ref, y_ref):
       y_ref[...] = x_ref[...].reshape(output_shape)
 
-    key = jax.random.key(42)
-    x = jax.random.uniform(
-        key, shape=input_shape, minval=-10.0, maxval=10.0
-    ).astype(dtype)
+    x = (
+        np.random.default_rng(42)
+        .uniform(-10.0, 10.0, size=input_shape)
+        .astype(dtype)
+    )
     out = self.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct(output_shape, dtype),
@@ -5751,10 +5746,11 @@ class MiscellaneousTest(ptu.PallasTPUTest):
       def kernel(x_ref, y_ref):
         y_ref[...] = x_ref[...].reshape(out_shape)
 
-      key = jax.random.key(42)
-      x = jax.random.uniform(
-          key, shape=in_shape, minval=-10.0, maxval=10.0
-      ).astype(dtype)
+      x = (
+          np.random.default_rng(42)
+          .uniform(-10.0, 10.0, size=in_shape)
+          .astype(dtype)
+      )
       out = self.pallas_call(
           kernel,
           out_shape=jax.ShapeDtypeStruct(out_shape, dtype),
