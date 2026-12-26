@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/jax",
     "ref": "dogfood",
-    "sha": "b471c4bc3a59a32579ec9dca757324f5dd20c297"
+    "sha": "cf1f20f4a41a5747ab98c35f8996a0f812288852"
   },
   "upstream": {
     "repo": "jax-ml/jax",
     "ref": "main",
-    "sha": "7f1f22d57bb7423f282fad741346a0c2ea528943"
+    "sha": "532b404d77afa5b5748d1d100b61af2b43439488"
   },
-  "prepared_at": "2026-12-21T20:13:18+00:00",
+  "prepared_at": "2026-12-26T22:31:33+00:00",
   "problems": [
     {
       "id": "custom-vjp-input-residual",
@@ -184,6 +184,22 @@
           ],
           "result": "passed",
           "detail": "The same 7 cases passed at b471c4bc3a59a32579ec9dca757324f5dd20c297. The complete checkify suite passed all 144 cases. The standalone example produced -0.9899925."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "7 of 7 regression cases failed on upstream 532b404d77afa5b5748d1d100b61af2b43439488 with jaxlib 0.12.2+nsiccha.zeta2 on CPU. The standalone example produced 1.0."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 7 cases passed at cf1f20f4a41a5747ab98c35f8996a0f812288852. The complete checkify suite passed all 144 cases. The standalone example produced -0.9899925."
         }
       ],
       "draft": {
@@ -339,6 +355,22 @@
           ],
           "result": "passed",
           "detail": "The same 1 case passed at b471c4bc3a59a32579ec9dca757324f5dd20c297. The complete checkify suite passed all 144 cases. The standalone example produced -inf."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "1 of 1 regression case failed on upstream 532b404d77afa5b5748d1d100b61af2b43439488 with jaxlib 0.12.2+nsiccha.zeta2 on CPU. The standalone example produced AttributeError: 'Error' object has no attribute 'has_error'."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 1 case passed at cf1f20f4a41a5747ab98c35f8996a0f812288852. The complete checkify suite passed all 144 cases. The standalone example produced -inf."
         }
       ],
       "draft": {
@@ -499,6 +531,22 @@
           ],
           "result": "passed",
           "detail": "The same 1 case passed at b471c4bc3a59a32579ec9dca757324f5dd20c297. The complete checkify suite passed all 144 cases. The standalone example produced too large (`check` failed)."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "1 of 1 regression case failed on upstream 532b404d77afa5b5748d1d100b61af2b43439488 with jaxlib 0.12.2+nsiccha.zeta2 on CPU. The standalone example produced None."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 1 case passed at cf1f20f4a41a5747ab98c35f8996a0f812288852. The complete checkify suite passed all 144 cases. The standalone example produced too large (`check` failed)."
         }
       ],
       "draft": {
@@ -664,6 +712,22 @@
           ],
           "result": "passed",
           "detail": "The same 2 cases passed at b471c4bc3a59a32579ec9dca757324f5dd20c297. The complete checkify suite passed all 144 cases. The standalone example produced -0.9899925."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "2 of 2 regression cases failed on upstream 532b404d77afa5b5748d1d100b61af2b43439488 with jaxlib 0.12.2+nsiccha.zeta2 on CPU. The standalone example produced ValueError: foreach() argument 2 is shorter than argument 1."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 2 cases passed at cf1f20f4a41a5747ab98c35f8996a0f812288852. The complete checkify suite passed all 144 cases. The standalone example produced -0.9899925."
         }
       ],
       "draft": {
@@ -792,6 +856,30 @@
           ],
           "result": "not-run",
           "detail": "The installed wheel predates the fix for cancellation just below zero. This regression needs a wheel built with the revised StableHLO patch."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "git apply --check for the XLA and StableHLO patches"
+          ],
+          "result": "passed",
+          "detail": "The JAX patches apply to XLA f1a81c2938b3f0efb5d37d10b2dde5383c965eb2 and StableHLO 1ec46bfdca01bbb9be925719e32b651ff8e50959."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "SciPy comparison of zeta, polygamma and grad(digamma)"
+          ],
+          "result": "passed",
+          "detail": "42 scalar comparisons including negative nonintegral arguments passed on cpu with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at cf1f20f4a41a5747ab98c35f8996a0f812288852."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/lax_scipy_special_functions_test.py::testZetaNegativeQ with the rebuilt jaxlib"
+          ],
+          "result": "not-run",
+          "detail": "The installed wheel predates the fix for cancellation just below zero. This regression needs a wheel built with the revised StableHLO patch."
         }
       ]
     },
@@ -883,6 +971,30 @@
           ],
           "result": "passed",
           "detail": "19 passed and 0 skipped on NVIDIA GeForce RTX 5060 Ti with jaxlib 0.12.1+nsiccha.zeta1 and the Python sources at b471c4bc3a59a32579ec9dca757324f5dd20c297. JAX_ENABLE_X64=0."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/linalg_test.py"
+          ],
+          "result": "passed",
+          "detail": "49 passed and 0 skipped on cpu with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at cf1f20f4a41a5747ab98c35f8996a0f812288852. JAX_ENABLE_X64=0."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/linalg_test.py"
+          ],
+          "result": "passed",
+          "detail": "53 passed and 0 skipped on cpu with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at cf1f20f4a41a5747ab98c35f8996a0f812288852. JAX_ENABLE_X64=1."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/linalg_test.py"
+          ],
+          "result": "passed",
+          "detail": "19 passed and 0 skipped on NVIDIA GeForce RTX 5060 Ti with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at cf1f20f4a41a5747ab98c35f8996a0f812288852. JAX_ENABLE_X64=0."
         }
       ]
     },
@@ -962,6 +1074,22 @@
           ],
           "result": "passed",
           "detail": "74 passed and 0 skipped on NVIDIA GeForce RTX 5060 Ti with jaxlib 0.12.1+nsiccha.zeta1 and the Python sources at b471c4bc3a59a32579ec9dca757324f5dd20c297. Both add and subtract gave the expected values and input_batching_dims = [0, 1]."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/lax_vmap_test.py"
+          ],
+          "result": "passed",
+          "detail": "74 passed and 0 skipped on cpu with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at cf1f20f4a41a5747ab98c35f8996a0f812288852. Both add and subtract gave the expected values and input_batching_dims = [1]."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/lax_vmap_test.py"
+          ],
+          "result": "passed",
+          "detail": "74 passed and 0 skipped on NVIDIA GeForce RTX 5060 Ti with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at cf1f20f4a41a5747ab98c35f8996a0f812288852. Both add and subtract gave the expected values and input_batching_dims = [0, 1]."
         }
       ]
     }
