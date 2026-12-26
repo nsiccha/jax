@@ -17,6 +17,10 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 ## Unreleased
 
 * Changes
+  * With the default user checks, `checkify` now accepts a `vmap` of
+    {func}`jax.lax.while_loop` with a batched condition when neither the
+    condition nor the body contains checks. To check inside such a loop
+    or enable automatic checks, apply `checkify` before `vmap`.
   * GPU lowering of nested additive and subtractive scatters now keeps a full
     outer window axis with the existing batch axes when there is one indexed
     window per batch. This improves memory access in batched row-read gradients

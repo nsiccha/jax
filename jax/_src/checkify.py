@@ -894,7 +894,16 @@ def while_loop_error_check(ctx: CheckifyContext, error, enabled_errors,
                            *in_flat, cond_nconsts, cond_jaxpr,
                            body_nconsts, body_jaxpr):
   if cond_jaxpr.out_avals[0].shape:
-    # TODO(lenamartens, sharadmv): support batched while.
+    # Batching can reduce a check across lanes before the while masks out
+    # finished lanes. If neither jaxpr has a check, we can leave the loop
+    # alone. Automatic checks can introduce errors absent from the effects.
+    if enabled_errors <= user_checks and not any(
+        isinstance(eff, ErrorEffect)
+        for eff in cond_jaxpr.effects | body_jaxpr.effects):
+      return error, lax.while_p.bind(
+          *in_flat, cond_nconsts=cond_nconsts, cond_jaxpr=cond_jaxpr,
+          body_nconsts=body_nconsts, body_jaxpr=body_jaxpr)
+    # TODO(lenamartens, sharadmv): mask errors in batched while.
     raise ValueError('Checkify does not support batched while-loops '
                      '(checkify-of-vmap-of-while). \nHint: if possible, move '
                      'the vmap to the outer level to get '

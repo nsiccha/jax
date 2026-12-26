@@ -1718,6 +1718,69 @@ class AssertPrimitiveTests(jtu.JaxTestCase):
     self.assertIsNotNone(err.get())
     self.assertIn("should be positive", err.get())
 
+  @jtu.sample_product(jit=[False, True])
+  def test_checkify_of_vmap_of_while_no_checks(self, jit):
+    @jax.vmap
+    def fun(x):
+      return lax.while_loop(lambda i: i < 5, lambda i: i + 1, x)
+
+    checked = checkify.checkify(fun)
+    if jit:
+      checked = jax.jit(checked)
+    err, out = checked(jnp.array([2, 5, 6]))
+    self.assertIsNone(err.get())
+    self.assertArraysEqual(out, jnp.array([5, 5, 6]))
+
+  def test_checkify_of_vmap_of_while_surrounding_checks(self):
+    def f(x, limit, step):
+      checkify.check(x[0] >= 0, "before {}", x[0])
+
+      @jax.vmap
+      def loop(i):
+        return lax.while_loop(lambda j: j < limit, lambda j: j + step, i)
+
+      out = loop(x)
+      checkify.check(out[-1] <= limit, "after {}", out[-1])
+      return out
+
+    checked = jax.jit(checkify.checkify(f))
+    err, out = checked(jnp.array([-1, 5, 8]), 5, 2)
+    self.assertArraysEqual(out, jnp.array([5, 5, 8]))
+    self.assertStartsWith(err.get(), "before -1")
+    err, out = checked(jnp.array([2, 5, 8]), 5, 2)
+    self.assertArraysEqual(out, jnp.array([6, 5, 8]))
+    self.assertStartsWith(err.get(), "after 8")
+
+  @jtu.sample_product(in_cond=[False, True])
+  def test_checkify_of_vmap_of_while_debug_check(self, in_cond):
+    @jax.jit
+    def check(i):
+      checkify.debug_check(i < 5, "unexpected {}", i)
+
+    def cond(i):
+      if in_cond:
+        check(i)
+      return i < 5
+
+    def body(i):
+      if not in_cond:
+        check(i)
+      return i + 1
+
+    checked = checkify.checkify(jax.vmap(lambda i: lax.while_loop(cond, body, i)))
+    with self.assertRaisesRegex(ValueError, "checkify-of-vmap-of-while"):
+      checked(jnp.array([2, 5, 6]))
+
+  def test_checkify_of_vmap_of_while_automatic_checks(self):
+    @jax.vmap
+    def fun(x):
+      return lax.while_loop(lambda i: i < 5, lambda i: i + 1 / (5 - i), x)
+
+    # A division by zero in an inactive lane must not be reported or ignored
+    # by treating the body as free of checks.
+    with self.assertRaisesRegex(ValueError, "checkify-of-vmap-of-while"):
+      checkify.checkify(fun, errors=checkify.div_checks)(jnp.array([2., 5.]))
+
   def test_checkify_of_vmap_of_while_errors(self):
     @jax.vmap
     def fun(n, v):
