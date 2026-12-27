@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/jax",
     "ref": "dogfood",
-    "sha": "cf1f20f4a41a5747ab98c35f8996a0f812288852"
+    "sha": "8129936d54fbe747b4adb79de137ce121be71a82"
   },
   "upstream": {
     "repo": "jax-ml/jax",
     "ref": "main",
     "sha": "532b404d77afa5b5748d1d100b61af2b43439488"
   },
-  "prepared_at": "2026-12-26T22:31:33+00:00",
+  "prepared_at": "2026-12-27T01:04:40+00:00",
   "problems": [
     {
       "id": "custom-vjp-input-residual",
@@ -200,6 +200,22 @@
           ],
           "result": "passed",
           "detail": "The same 7 cases passed at cf1f20f4a41a5747ab98c35f8996a0f812288852. The complete checkify suite passed all 144 cases. The standalone example produced -0.9899925."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "7 of 7 regression cases failed on upstream 532b404d77afa5b5748d1d100b61af2b43439488 with jaxlib 0.12.2+nsiccha.zeta2 on CPU. The standalone example produced 1.0."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 7 cases passed at 8129936d54fbe747b4adb79de137ce121be71a82. The complete checkify suite passed all 150 cases. The standalone example produced -0.9899924966004454."
         }
       ],
       "draft": {
@@ -371,6 +387,22 @@
           ],
           "result": "passed",
           "detail": "The same 1 case passed at cf1f20f4a41a5747ab98c35f8996a0f812288852. The complete checkify suite passed all 144 cases. The standalone example produced -inf."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "1 of 1 regression case failed on upstream 532b404d77afa5b5748d1d100b61af2b43439488 with jaxlib 0.12.2+nsiccha.zeta2 on CPU. The standalone example produced AttributeError: 'Error' object has no attribute 'has_error'."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 1 case passed at 8129936d54fbe747b4adb79de137ce121be71a82. The complete checkify suite passed all 150 cases. The standalone example produced -inf."
         }
       ],
       "draft": {
@@ -547,6 +579,22 @@
           ],
           "result": "passed",
           "detail": "The same 1 case passed at cf1f20f4a41a5747ab98c35f8996a0f812288852. The complete checkify suite passed all 144 cases. The standalone example produced too large (`check` failed)."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "1 of 1 regression case failed on upstream 532b404d77afa5b5748d1d100b61af2b43439488 with jaxlib 0.12.2+nsiccha.zeta2 on CPU. The standalone example produced None."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 1 case passed at 8129936d54fbe747b4adb79de137ce121be71a82. The complete checkify suite passed all 150 cases. The standalone example produced too large (`check` failed)."
         }
       ],
       "draft": {
@@ -728,6 +776,22 @@
           ],
           "result": "passed",
           "detail": "The same 2 cases passed at cf1f20f4a41a5747ab98c35f8996a0f812288852. The complete checkify suite passed all 144 cases. The standalone example produced -0.9899925."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "2 of 2 regression cases failed on upstream 532b404d77afa5b5748d1d100b61af2b43439488 with jaxlib 0.12.2+nsiccha.zeta2 on CPU. The standalone example produced ValueError: foreach() argument 2 is shorter than argument 1."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 2 cases passed at 8129936d54fbe747b4adb79de137ce121be71a82. The complete checkify suite passed all 150 cases. The standalone example produced -0.9899924966004454."
         }
       ],
       "draft": {
@@ -776,15 +840,22 @@
             "original": [
               "2bcd543cef73fb8a8bd867a5474e88e7cbdfdc46"
             ]
+          },
+          {
+            "sha": "8129936d54fbe747b4adb79de137ce121be71a82",
+            "title": "[tests] allow the float32 overflow in testZetaNegativeQ's expected values",
+            "original": [
+              "8129936d54fbe747b4adb79de137ce121be71a82"
+            ]
           }
         ],
-        "why_together": "The original patch reflects negative arguments. The follow-up avoids cancellation near zero and adds a numerical regression."
+        "why_together": "The original patch reflects negative arguments. The follow-up avoids cancellation near zero and adds a numerical regression. The last commit lets that regression expect a float32 overflow, which pytest would otherwise report as an error."
       },
       "depends_on": [],
       "requires": [
         {
           "name": "jaxlib built from this line",
-          "build": "jaxlib 0.12.1+nsiccha.zeta1",
+          "build": "jaxlib 0.12.2+nsiccha.zeta2",
           "why": "The fix is in jaxlib's native StableHLO; a stock jaxlib keeps the wrong values."
         }
       ],
@@ -876,10 +947,10 @@
         {
           "base": "532b404d77afa5b5748d1d100b61af2b43439488",
           "tests": [
-            "tests/lax_scipy_special_functions_test.py::testZetaNegativeQ with the rebuilt jaxlib"
+            "tests/lax_scipy_special_functions_test.py::testZetaNegativeQ"
           ],
-          "result": "not-run",
-          "detail": "The installed wheel predates the fix for cancellation just below zero. This regression needs a wheel built with the revised StableHLO patch."
+          "result": "passed",
+          "detail": "The 3 cases passed on CPU with JAX_ENABLE_X64=0 and 1, jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at 8129936d54fbe747b4adb79de137ce121be71a82. That jaxlib was built with this branch's StableHLO patch."
         }
       ]
     },
@@ -1092,6 +1163,61 @@
           "detail": "74 passed and 0 skipped on NVIDIA GeForce RTX 5060 Ti with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at cf1f20f4a41a5747ab98c35f8996a0f812288852. Both add and subtract gave the expected values and input_batching_dims = [0, 1]."
         }
       ]
+    },
+    {
+      "id": "batched-while-without-checks",
+      "role": "fix",
+      "title": "checkify refuses a vmapped while loop that contains no check",
+      "summary": "checkify raises a ValueError for every while loop whose condition is batched, because a check inside such a loop could report an error from a lane that has already finished. It also refuses loops that contain no check, so a model with a data-dependent loop per observation cannot be checked at all. Keep the original loop when only user checks are enabled and neither the condition nor the body has a check effect. Checks inside the loop and automatic checks are still refused.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/jax-ml/jax/pull/12843",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/jax-ml/jax/issues/11905",
+          "relation": "related"
+        }
+      ],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "263668aec9b937b64000515c60e4c929c49782d1",
+            "title": "[checkify] Preserve batched while loops without local checks",
+            "original": [
+              "263668aec9b937b64000515c60e4c929c49782d1"
+            ]
+          }
+        ],
+        "why_together": "The rule and its regression tests are one change. It was cherry-picked from d9060efacb6acdeebb650b6a57f6eb9b34c3f1e4 on the public release branch jax-v0.12.2-fleet-repairs."
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "3 of 6 regression cases failed on upstream 532b404d77afa5b5748d1d100b61af2b43439488 with jaxlib 0.12.2+nsiccha.zeta2 on CPU. The standalone example produced ValueError: Checkify does not support batched while-loops (checkify-of-vmap-of-while). ."
+        },
+        {
+          "base": "532b404d77afa5b5748d1d100b61af2b43439488",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 6 cases passed at 8129936d54fbe747b4adb79de137ce121be71a82. The complete checkify suite passed all 150 cases. The standalone example produced [5, 5, 6] None."
+        }
+      ],
+      "draft": {
+        "title": "checkify refuses a vmapped while loop that contains no check",
+        "prepared_at": "2026-12-27T01:10:00+00:00",
+        "body": "## Reproducer\n\nOn JAX main at `532b404d77af` with jaxlib 0.12.2 on CPU, run\n\n```python\nimport jax\nimport jax.numpy as jnp\nfrom jax.experimental import checkify\n\n\ndef steps(x):\n    checkify.check(x[0] >= 0, \"negative start\")\n    return jax.vmap(lambda i: jax.lax.while_loop(lambda j: j < 5, lambda j: j + 1, i))(x)\n\n\nerr, out = jax.jit(checkify.checkify(steps))(jnp.array([2, 5, 6]))\nprint(out.tolist(), err.get())\n```\n\n## Observed\n\ncheckify raises `ValueError: Checkify does not support batched while-loops (checkify-of-vmap-of-while)`, although the loop contains no check.\n\n## Expected\n\n`[5, 5, 6] None`. The loop cannot change the error, so the check before it should work as usual.\n\n## Proposed fix\n\nWhen only user checks are enabled, look for check effects in the condition and the body. If there are none, bind the original while primitive and pass the incoming error through. Keep the refusal for checks inside the loop and for automatic checks, which could report an error from a lane that has already finished."
+      }
     }
   ]
 }
