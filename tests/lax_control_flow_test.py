@@ -3442,6 +3442,66 @@ class LaxControlFlowTest(jtu.JaxTestCase):
       return x + y
     jax.linearize(f, 1., 2.)  # don't crash
 
+  @parameterized.product(in_condition=[False, True], nested=[False, True])
+  def test_checkpoint_known_while_with_effectful_predicate(
+      self, in_condition, nested):
+    seen = []
+
+    @jax.custom_batching.sequential_vmap
+    def below_limit(i, limit):
+      lax.cond(i == 2, lambda: jax.debug.callback(seen.append, i),
+               lambda: None)
+      return i < limit
+
+    def count(n):
+      if in_condition:
+        return lax.while_loop(lambda i: below_limit(i, n), lambda i: i + 1, 0)
+      return lax.while_loop(lambda i: i < n,
+                            lambda i: i + below_limit(i, n).astype(i.dtype), 0)
+
+    @jax.checkpoint
+    def f(x, n):
+      if nested:
+        steps = lax.fori_loop(0, 2, lambda i, s: s + count(n + i), 0)
+      else:
+        steps = count(n)
+      return steps.astype(x.dtype) * x ** 2
+
+    grad = jax.jit(jax.value_and_grad(f))
+    for n in (0, 4):
+      steps = 2 * n + 1 if nested else n
+      y, dx = grad(3., n)
+      self.assertEqual(y, 9. * steps)
+      self.assertEqual(dx, 6. * steps)
+      jax.effects_barrier()
+      # remat3 may replay debug callbacks. Both paths must preserve the
+      # guard, and the partial-evaluation rule runs the loop only once.
+      expected = [2] * (2 if nested else 1) if n else []
+      if config.remat3.value:
+        self.assertIn([int(i) for i in seen], (expected, expected * 2))
+      else:
+        self.assertEqual([int(i) for i in seen], expected)
+      seen.clear()
+
+  def test_checkpoint_known_while_updates_ref_once(self):
+    @jax.jit
+    def run(x, n):
+      calls = jax.new_ref(0, grad=False)
+
+      @jax.checkpoint
+      def f(x):
+        def step(i):
+          calls[()] += 1
+          return i + 1
+        return x * lax.while_loop(lambda i: i < n, step, 0)
+
+      return jax.value_and_grad(f)(x), calls[()]
+
+    (y, dx), calls = run(2., 5)
+    self.assertEqual(y, 10.)
+    self.assertEqual(dx, 5.)
+    self.assertEqual(calls, 5)
+
   def test_while_readonly_carry_optimization(self):
     # https://github.com/google/flax/issues/4700
     def foo(w, x, c_max):

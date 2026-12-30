@@ -17,6 +17,11 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 ## Unreleased
 
 * Changes
+  * {func}`jax.checkpoint` can now differentiate computations that use the
+    result of an effectful {func}`jax.lax.while_loop` with known inputs.
+    The partial evaluator runs the loop once and saves any required final
+    values. Reverse-mode differentiation through a dynamic loop itself
+    remains unsupported.
   * With the default user checks, `checkify` now accepts a `vmap` of
     {func}`jax.lax.while_loop` with a batched condition when neither the
     condition nor the body contains checks. To check inside such a loop
