@@ -2872,6 +2872,32 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
                             check_dtypes=np.issubdtype(dtype, np.inexact))
     self._CompileAndCheck(jnp.frexp, args_maker)
 
+  @parameterized.product(dtype=(np.float32, np.float64), flush=(False, True))
+  @jtu.run_on_devices("cpu")
+  def testLogSubnormal(self, dtype, flush):
+    info = np.finfo(dtype)
+    tiny = info.tiny
+    interior = 1e-310 if dtype == np.float64 else 1e-40
+    x = np.array([info.smallest_subnormal, interior, tiny / 2,
+                  np.nextafter(tiny, dtype(0)), tiny, 1., 2., info.max],
+                 dtype=dtype)
+    expected = np.array([math.log(v) for v in x], dtype=dtype)
+
+    def check(actual):
+      if flush:
+        self.assertTrue(np.all(np.isneginf(actual[x < tiny])))
+        np.testing.assert_array_max_ulp(actual[x >= tiny], expected[x >= tiny], 1)
+      else:
+        np.testing.assert_array_max_ulp(actual, expected, 1)
+
+    with config.enable_x64(True), config.cpu_flush_subnormals(flush):
+      log = jax.jit(jnp.log)
+      # Dynamic arguments exercise the CPU kernel instead of constant folding.
+      with self.subTest("scalar"):
+        check(np.array([log(v) for v in x]))
+      with self.subTest("vector"):
+        check(np.asarray(log(x)))
+
   def _np_ftz(self, x):
     info = dtypes.finfo(x.dtype)
     with jtu.ignore_warning(category=RuntimeWarning), np.errstate(all="ignore"):

@@ -54,6 +54,9 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     (`jax.executor.call_executor_p` replaces `call_thunky_p`).
 
 * Bug fixes
+  * When `jax_cpu_flush_subnormals` is false, {func}`jax.numpy.log` on CPU
+    now handles positive subnormal float32 and float64 inputs. This requires
+    rebuilding jaxlib with the XNNPACK patch. The default is unchanged.
   * Fixed {func}`jax.random.generalized_normal` and {func}`jax.random.ball`
     returning exact zeros for large `p` ({jax-issue}`#43694`).
   * Fixed {mod}`jax.experimental.checkify` giving wrong gradients for, or

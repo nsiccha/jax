@@ -1,0 +1,8 @@
+diff --git a/third_party/xnnpack/workspace.bzl b/third_party/xnnpack/workspace.bzl
+--- a/third_party/xnnpack/workspace.bzl
++++ b/third_party/xnnpack/workspace.bzl
+@@ -21,3 +21,4 @@
+     # LINT.IfChange
+     tf_http_archive(
++        patch_file = ["@@//third_party:xnnpack/log_subnormal.patch"],
+         name = "XNNPACK",

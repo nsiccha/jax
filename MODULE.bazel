@@ -49,6 +49,8 @@ archive_override(
     patches = [
         # Applies //third_party:stablehlo/zeta_negative_q.patch to StableHLO.
         "//third_party:xla/stablehlo_zeta_negative_q.patch",
+        # Normalize subnormal inputs in the CPU log kernel.
+        "//third_party:xla/xnnpack_log_subnormal.patch",
     ],
     strip_prefix = "xla-f1a81c2938b3f0efb5d37d10b2dde5383c965eb2",
     urls = ["https://github.com/openxla/xla/archive/f1a81c2938b3f0efb5d37d10b2dde5383c965eb2.tar.gz"],

@@ -1,0 +1,27 @@
+diff --git a/ynnpack/base/simd/target_independent.inc b/ynnpack/base/simd/target_independent.inc
+--- a/ynnpack/base/simd/target_independent.inc
++++ b/ynnpack/base/simd/target_independent.inc
+@@ -477,6 +477,21 @@
+     y = x + one;
+   }
++  // Only normal numbers have the implicit leading one restored below.
++  // Scale positive subnormals exactly, then undo the shift in the exponent
++  // before the final multiply-add. Under DAZ these inputs compare equal to
++  // zero and follow the existing log(0) path. For log1p, 1 + x cannot be
++  // positive and subnormal for representable x.
++  auto shift = zero;
++  if constexpr (p == 0 &&
++                (std::is_same_v<T, float> || std::is_same_v<T, double>)) {
++    constexpr int kShift = mantissa_bits(T{});
++    auto positive = select(y > zero, y, one);
++    auto tiny = positive < broadcast<N>(std::numeric_limits<T>::min());
++    auto scale = broadcast<N>(static_cast<T>(1ull << kShift));
++    y = y * select(tiny, scale, one);
++    shift = select(tiny, broadcast<N>(static_cast<T>(kShift)), zero);
++  }
+   // Decompose y into 2^exp*r. This is basically the exponent and mantissa of y.
+-  auto exp = floor_log2(y);
++  auto exp = floor_log2(y) - shift;
+-
++
+   // We want the mantissa with the exponent of 1.0.
