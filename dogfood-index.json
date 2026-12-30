@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/jax",
     "ref": "dogfood",
-    "sha": "8129936d54fbe747b4adb79de137ce121be71a82"
+    "sha": "f1ade1b25217c5834a3896031b84ce0d2f0ffa4f"
   },
   "upstream": {
     "repo": "jax-ml/jax",
     "ref": "main",
     "sha": "532b404d77afa5b5748d1d100b61af2b43439488"
   },
-  "prepared_at": "2026-12-27T01:04:40+00:00",
+  "prepared_at": "2026-12-30T11:30:16+00:00",
   "problems": [
     {
       "id": "custom-vjp-input-residual",
@@ -1218,6 +1218,64 @@
         "prepared_at": "2026-12-27T01:10:00+00:00",
         "body": "## Reproducer\n\nOn JAX main at `532b404d77af` with jaxlib 0.12.2 on CPU, run\n\n```python\nimport jax\nimport jax.numpy as jnp\nfrom jax.experimental import checkify\n\n\ndef steps(x):\n    checkify.check(x[0] >= 0, \"negative start\")\n    return jax.vmap(lambda i: jax.lax.while_loop(lambda j: j < 5, lambda j: j + 1, i))(x)\n\n\nerr, out = jax.jit(checkify.checkify(steps))(jnp.array([2, 5, 6]))\nprint(out.tolist(), err.get())\n```\n\n## Observed\n\ncheckify raises `ValueError: Checkify does not support batched while-loops (checkify-of-vmap-of-while)`, although the loop contains no check.\n\n## Expected\n\n`[5, 5, 6] None`. The loop cannot change the error, so the check before it should work as usual.\n\n## Proposed fix\n\nWhen only user checks are enabled, look for check effects in the condition and the body. If there are none, bind the original while primitive and pass the incoming error through. Keep the refusal for checks inside the loop and for automatic checks, which could report an error from a lane that has already finished."
       }
+    },
+    {
+      "id": "cpu-log-subnormal",
+      "role": "fix",
+      "title": "CPU log gives wrong answers for tiny positive inputs with flushing disabled",
+      "summary": "With jax_cpu_flush_subnormals disabled, compiled scalar and vector log treat subnormal inputs as if they had the implicit leading one of a normal number. For example, the natural log of the smallest positive float64 is about −744.44, but the CPU kernel returns about −709.09. Normalize positive float32 and float64 subnormals by an exact power of two and compensate in the exponent. The default flushing mode is unchanged.",
+      "repairs": [],
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "f1ade1b25217c5834a3896031b84ce0d2f0ffa4f",
+            "title": "[build] Normalize subnormal inputs to the CPU log kernel in jaxlib",
+            "original": [
+              "f1ade1b25217c5834a3896031b84ce0d2f0ffa4f"
+            ]
+          }
+        ],
+        "why_together": "The JAX build applies the XNNPACK kernel fix through the pinned XLA dependency. The test exercises dynamic scalar and vector inputs in both flushing modes."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "jaxlib rebuilt with the XNNPACK log patch",
+          "why": "The CPU log implementation is compiled into jaxlib."
+        }
+      ],
+      "validation": [
+        {
+          "base": "f1ade1b25217c5834a3896031b84ce0d2f0ffa4f",
+          "native_build": "jaxlib 0.12.2+nsiccha.zeta2",
+          "tests": [
+            "tests/lax_numpy_test.py LaxBackedNumpyTests.testLogSubnormal"
+          ],
+          "result": "failed",
+          "detail": "Expected baseline failure with the existing binary. Both precisions failed for scalar and vector inputs with flushing off. Both flushing-on cases passed."
+        },
+        {
+          "base": "f1ade1b25217c5834a3896031b84ce0d2f0ffa4f",
+          "native_build": "Standalone XLA VectorLog with the patched XNNPACK headers",
+          "tests": [
+            "CPU kernel comparison against higher-precision logarithms",
+            "Compiled JAX foreign function calls in both flushing modes"
+          ],
+          "result": "passed",
+          "detail": "All 8,388,607 positive float32 subnormals and 254,215 sampled float64 subnormals agreed within one unit in the last place with flushing disabled. With flushing enabled they gave negative infinity. The patched and original kernels gave identical bits on 200,000 sampled positive normal inputs per precision in both modes."
+        },
+        {
+          "base": "f1ade1b25217c5834a3896031b84ce0d2f0ffa4f",
+          "tests": [
+            "tests/lax_numpy_test.py LaxBackedNumpyTests.testLogSubnormal"
+          ],
+          "result": "not-run",
+          "detail": "End-to-end verification with a rebuilt jaxlib is pending."
+        }
+      ]
     }
   ]
 }
