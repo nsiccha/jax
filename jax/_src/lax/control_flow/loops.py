@@ -2028,6 +2028,13 @@ def _while_partial_eval(trace: pe.JaxprTrace, *tracers: pe.Tracer, cond_nconsts:
 
 # TODO(mattjj): de-duplicate code with _while_partial_eval
 def _while_partial_eval_custom(saveable, unks_in, inst_in, eqn):
+  # Like other known effectful equations, run the loop only on the known
+  # side. Splitting its body or condition could require saving a residual
+  # per iteration, and replaying the loop could repeat effects. Let the
+  # caller save just the final outputs needed by the staged computation.
+  if not any(unks_in) and ad_checkpoint._has_effects(eqn.effects):
+    return eqn, None, [False] * len(eqn.outvars), [False] * len(eqn.outvars), []
+
   del saveable  # We can't save any residuals anyway (w/o dynamic shapes)!
   cond_jaxpr = eqn.params['cond_jaxpr']
   cond_nconsts = eqn.params['cond_nconsts']
