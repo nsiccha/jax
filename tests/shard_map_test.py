@@ -720,6 +720,19 @@ class ShardMapTest(jtu.JaxTestCase):
     self.assertEqual(loss, 2 * sum(range(64)))
     self.assertAllClose(grad, 2 * np.ones_like(a))
 
+  def test_all_to_all_untiled_grad(self):
+    mesh = jtu.create_mesh((4,), ('x',))
+    x = np.arange(16 * 3 * 2, dtype=np.float32).reshape(16, 3, 2) * 0.01
+
+    @jax.shard_map(
+        mesh=mesh, in_specs=P('x', None, None), out_specs=P('x', None, None))
+    def f(x):
+      y = lax.all_to_all(x, 'x', split_axis=0, concat_axis=1, tiled=False)
+      return lax.all_to_all(y, 'x', split_axis=1, concat_axis=0, tiled=False)
+
+    self.assertArraysEqual(f(x), x)
+    jtu.check_grads(f, (x,), order=2, modes=['fwd', 'rev'])
+
   def test_eager_repr(self):
     mesh = jtu.create_mesh((2, 2), ('x', 'y'))
     s = None
@@ -2424,9 +2437,6 @@ class ShardMapTest(jtu.JaxTestCase):
     self.assertEqual(e2.primitive.name, 'pvary')
 
   def test_check_rep_false_grads(self):
-    if jtu.is_device_tpu(5, 'e'):
-      self.skipTest('TODO(b/307508823): Test currently fails on TPU v5e')
-
     # This test is redundant with the systematic tests below, but it serves as a
     # direct regression test for a bug.
     mesh = jtu.create_mesh((4,), ('heads',))
@@ -2636,6 +2646,37 @@ class ShardMapTest(jtu.JaxTestCase):
       with self.assertRaisesRegex(
           ValueError, 'requires varying manual axes to match'):
         jax.jit(f)(x, c)
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_ldexp_mixed_vma(self, mesh):
+    x = jax.device_put(np.array([1.0, 3.0]), P('x'))
+    n = jax.device_put(np.array([2, 4]), P('y'))
+
+    @jax.jit
+    @shard_map(in_specs=(P('x'), P('y')), out_specs=P(('x', 'y')))
+    def f(x, n):
+      return jnp.ldexp(x, n)
+
+    self.assertAllClose(f(x, n), np.array([4.0, 16.0, 12.0, 48.0]))
+    dx = jax.grad(lambda x: f(x, n).sum())(x)
+    self.assertAllClose(dx, np.array([20.0, 20.0]))
+    with config.auto_pcast(False):
+      with self.assertRaisesRegex(
+          ValueError, 'requires varying manual axes to match'):
+        f(x, n)
+
+  @jtu.with_explicit_mesh((2,), 'i')
+  def test_frexp_exponent_type(self, mesh):
+    x = jax.device_put(np.array([1.0, 8.0]), P('i'))
+
+    def f(x):
+      _, e = jnp.frexp(x)
+      self.assertEqual(jax.typeof(e), jax.typeof(x).update(dtype=np.int32))
+      return e
+
+    self.assertAllClose(jax.jit(f)(x), np.array([1, 4], np.int32))
+    with self.assertRaisesRegex(ValueError, 'out_specs'):
+      shard_map(f, in_specs=P('i'), out_specs=P())(x)
 
   @parameterized.named_parameters(('erf', lax.erf), ('erfc', lax.erfc))
   @jtu.with_explicit_mesh((2,), 'i')
@@ -4012,6 +4053,38 @@ class ShardMapTest(jtu.JaxTestCase):
       return c
 
     _ = f(a, b)  # don't crash
+
+  def test_custom_linear_solve_replicated_const_varying_b(self):
+    # https://github.com/jax-ml/jax/issues/43749
+    mesh = jtu.create_mesh((4,), ('x',))
+    a = jnp.arange(8.0)
+    c = 2.0
+
+    def solve_fn(a, c):
+      return lax.custom_linear_solve(
+          lambda t: c * t, a, lambda mv, r: r / c, lambda mv, r: r / c)
+
+    g = jax.jit(shard_map(solve_fn, mesh=mesh, in_specs=(P('x'), P()),
+                          out_specs=P('x')))
+    self.assertAllClose(g(a, c), solve_fn(a, c))
+    self.assertAllClose(
+        jax.grad(lambda a, c: g(a, c).sum(), argnums=(0, 1))(a, c),
+        jax.grad(lambda a, c: solve_fn(a, c).sum(), argnums=(0, 1))(a, c))
+
+    cg_fn = lambda a, c: jax.scipy.sparse.linalg.cg(lambda u: c * u, a)[0]
+    g_cg = jax.jit(shard_map(cg_fn, mesh=mesh, in_specs=(P('x'), P()),
+                             out_specs=P('x')))
+    self.assertAllClose(g_cg(a, c), cg_fn(a, c))
+    self.assertAllClose(
+        jax.grad(lambda c: g_cg(a, c).sum())(c),
+        jax.grad(lambda c: cg_fn(a, c).sum())(c))
+
+    # Varying solve output with replicated b must not be typed as replicated.
+    fwd = lambda b, x0: lax.custom_linear_solve(
+        lambda t: t, b, lambda mv, r: r + x0)
+    with self.assertRaisesRegex(ValueError, 'require replication'):
+      jax.jit(shard_map(fwd, mesh=mesh, in_specs=(P(), P('x')),
+                        out_specs=P()))(jnp.arange(2.0), a)
 
   def test_temporary_error_suppression_flag(self):
     mesh = jtu.create_mesh((2,), ('i',))
@@ -6800,6 +6873,38 @@ class ShardMapTest(jtu.JaxTestCase):
         jax.vmap(inner_top_then_vmap)(x_2d), jnp.full((4, 4), 2.0)
     )
 
+  def test_nested_jit_lowering_cache_includes_axis_context(self):
+    mesh_xy = jtu.create_mesh((2, 2), ('x', 'y'), iota_order=True)
+    mesh_yx = jax.sharding.AbstractMesh(
+        (2, 2), ('y', 'x'),
+        axis_types=(jax.sharding.AxisType.Auto, jax.sharding.AxisType.Auto))
+    manual_xy = jax.sharding.AbstractMesh(
+        (2, 2), ('x', 'y'),
+        axis_types=(jax.sharding.AxisType.Manual, jax.sharding.AxisType.Manual),
+        abstract_device=mesh_xy.abstract_mesh.abstract_device)
+    empty_mesh = jax.sharding.AbstractMesh((), ())
+    g = jax.jit(lambda: lax.axis_index('x'))
+
+    @jax.jit
+    def f(x, y):
+      def first():
+        with jax.sharding.use_abstract_mesh(manual_xy):
+          return g()
+      with jax.sharding.use_abstract_mesh(empty_mesh):
+        i0 = shard_map(
+            first, mesh=mesh_yx, in_specs=(), out_specs=P(), check_vma=False)()
+      i1 = shard_map(
+          lambda b: b + g(), mesh=mesh_xy, in_specs=P('x', 'y'),
+          out_specs=P('x', 'y'), check_vma=False)(y)
+      return x + i0, i1
+
+    _, out1 = f(
+        jnp.zeros((2, 2), dtype=jnp.int32),
+        jax.device_put(
+            jnp.zeros((2, 2), dtype=jnp.int32),
+            NamedSharding(mesh_xy, P('x', 'y'))))
+    self.assertArraysEqual(out1, jnp.array([[0, 0], [1, 1]], dtype=jnp.int32))
+
 
 class FunSpec(NamedTuple):
   name: str
@@ -7346,6 +7451,52 @@ class SdyIntegrationTest(jtu.JaxTestCase):
       return lax.ppermute(a, 'x', perm=perm)
 
     self.assertIn('sdy.manual_computation', jax.jit(fwd).lower(a).as_text())
+
+  def test_lowering_cache_includes_axis_context(self):
+    mesh = jtu.create_mesh((2,), ('x',))
+    unit_x_mesh = jax.sharding.AbstractMesh(
+        (1, 2),
+        ('x', 'y'),
+        axis_types=(jax.sharding.AxisType.Auto, jax.sharding.AxisType.Auto),
+    )
+    manual_x_mesh = jax.sharding.AbstractMesh(
+        (2,),
+        ('x',),
+        axis_types=(jax.sharding.AxisType.Manual,),
+        abstract_device=mesh.abstract_mesh.abstract_device,
+    )
+    empty_mesh = jax.sharding.AbstractMesh((), ())
+
+    @jax.jit
+    def f(x, y):
+      def _zero_axis_index():
+        with jax.sharding.use_abstract_mesh(manual_x_mesh):
+          return lax.axis_index('x')
+
+      with jax.sharding.use_abstract_mesh(empty_mesh):
+        idx0 = shard_map(
+            _zero_axis_index,
+            mesh=unit_x_mesh,
+            in_specs=(),
+            out_specs=P(),
+            axis_names=frozenset({'x'}),
+            check_vma=False,
+        )()
+
+      idx1 = shard_map(
+          lambda b: b + lax.axis_index('x'),
+          mesh=mesh,
+          in_specs=P('x'),
+          out_specs=P('x'),
+      )(y)
+      return x + idx0, idx1
+
+    out0, out1 = f(
+        jnp.zeros((2,), dtype=jnp.int32),
+        jax.device_put(jnp.zeros((2,), dtype=jnp.int32), NamedSharding(mesh, P('x'))),
+    )
+    self.assertArraysEqual(out0, jnp.zeros((2,), dtype=jnp.int32))
+    self.assertArraysEqual(out1, jnp.array([0, 1], dtype=jnp.int32))
 
 
 if __name__ == '__main__':

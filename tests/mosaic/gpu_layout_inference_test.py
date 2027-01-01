@@ -195,9 +195,6 @@ class LayoutInferenceTest(parameterized.TestCase):
     self.checkOutLayouts(op, [layout])
 
   def test_infer_mulf_layout(self):
-    # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
-    if not hasattr(mgpu.dialect, "MulFOp"):
-      self.skipTest("Test requires jaxlib >= 0.12.2")
     shape = (128, 8)
     lhs_ty = ir.VectorType.get(shape, ir.Float4E2M1FNType.get())
     rhs_ty = ir.VectorType.get(shape, ir.Float8E4M3FNType.get())
@@ -1187,6 +1184,8 @@ class LayoutInferenceTest(parameterized.TestCase):
     # `TMEMRef.load` and `TMEMRef.store` only lower these layout pairs for
     # 16- and 32-bit types.
     tmem_layout, reg_layout = tmem_and_reg_layouts
+    if tmem_layout.vector_length not in (1, 32 // bitwidth):
+      self.skipTest("TMEM must be either unpacked or fully packed.")
     shape = (128, 128)
     constraint = cs.IsTransferableTmemRegisters(
         cs.TMEMLayout(tmem_layout),
@@ -1198,6 +1197,19 @@ class LayoutInferenceTest(parameterized.TestCase):
         constraint.is_valid_tmem_transfer(tmem_layout, reg_layout),
         bitwidth in (16, 32),
     )
+
+  @parameterized.parameters(1, 4)
+  def test_tcgen05_layout_8bit_is_only_transferable_to_packed_tmem(
+      self, packing
+  ):
+    tmem_layout = tcgen05.tmem_default_layout(packing)
+    constraint = cs.IsTransferableTmemRegisters(
+        cs.TMEMLayout(tmem_layout),
+        cs.RegisterLayout(fa.TCGEN05_LAYOUT_8BIT),
+        shape=(128, 128),
+        bitwidth=8,
+    )
+    self.assertEqual(constraint.holds(), packing == 4)
 
   def test_cannot_find_assignments_for_unsatisfiable_constraint_system(self):
     with ir.InsertionPoint(self.module.body):
@@ -1394,8 +1406,8 @@ class LayoutInferenceTest(parameterized.TestCase):
     self.checkOutTmemLayouts(op, [layout])
 
   def test_infer_tmem_layout_cast_correctly(self):
-    f32 = ir.F32Type.get()
-    ref_ty = ir.MemRefType.get((128, 128), f32, memory_space=mgpu.utils.tmem())
+    f16 = ir.F16Type.get()
+    ref_ty = ir.MemRefType.get((128, 128), f16, memory_space=mgpu.utils.tmem())
     layout = layouts.to_layout_attr(mgpu.TMEM_NATIVE_LAYOUT)
 
     with ir.InsertionPoint(self.module.body):
@@ -1423,10 +1435,10 @@ class LayoutInferenceTest(parameterized.TestCase):
       mgpu.infer_layout(self.module)
 
   def test_infer_tmem_alloc_layout_correctly(self):
-    f32 = ir.F32Type.get()
+    f16 = ir.F16Type.get()
     i32 = ir.IntegerType.get_signless(32)
     ptr_type = ir.MemRefType.get((1,), i32, memory_space=mgpu.utils.smem())
-    ref_ty = ir.MemRefType.get((128, 128), f32, memory_space=mgpu.utils.tmem())
+    ref_ty = ir.MemRefType.get((128, 128), f16, memory_space=mgpu.utils.tmem())
     layout = layouts.to_layout_attr(mgpu.TMEM_NATIVE_LAYOUT)
 
     with ir.InsertionPoint(self.module.body):
@@ -1439,8 +1451,8 @@ class LayoutInferenceTest(parameterized.TestCase):
     self.checkOutTmemLayouts(op, [layout])
 
   def test_tmem_dealloc_propagates_producer_layout(self):
-    f32 = ir.F32Type.get()
-    ref_ty = ir.MemRefType.get((128, 128), f32, memory_space=mgpu.utils.tmem())
+    f16 = ir.F16Type.get()
+    ref_ty = ir.MemRefType.get((128, 128), f16, memory_space=mgpu.utils.tmem())
     layout = layouts.to_layout_attr(mgpu.TMEM_NATIVE_LAYOUT)
 
     with ir.InsertionPoint(self.module.body):
@@ -1452,12 +1464,21 @@ class LayoutInferenceTest(parameterized.TestCase):
     self.checkInTmemLayouts(op, [layout])
     self.assertNotIn("out_tmem_layouts", op.attributes)
 
-  @parameterized.parameters(24, 128)
-  def test_infer_async_load_chooses_in_tmem_layouts_compatible_with_register_layout(self, columns):
-    f32 = ir.F32Type.get()
+  @parameterized.parameters(
+      (jnp.float32, fa.TCGEN05_LAYOUT, 1, 24),
+      (jnp.float32, fa.TCGEN05_LAYOUT, 1, 128),
+      (jnp.float8_e4m3fn, fa.TCGEN05_LAYOUT_8BIT, 4, 48),
+      (jnp.float8_e4m3fn, fa.TCGEN05_LAYOUT_8BIT, 4, 128),
+  )
+  def test_infer_async_load_chooses_in_tmem_layouts_compatible_with_register_layout(
+      self, dtype, out_layout, packing, columns
+  ):
+    element_type = mgpu.utils.dtype_to_ir_type(dtype)
     shape = (128, columns)
-    ref_type = ir.MemRefType.get(shape, f32, memory_space=mgpu.utils.tmem())
-    out_layout = layouts.to_layout_attr(fa.TCGEN05_LAYOUT)
+    ref_type = ir.MemRefType.get(
+        shape, element_type, memory_space=mgpu.utils.tmem()
+    )
+    out_layout = layouts.to_layout_attr(out_layout)
 
     with ir.InsertionPoint(self.module.body):
       ref = undefs(ref_type)
@@ -1465,7 +1486,7 @@ class LayoutInferenceTest(parameterized.TestCase):
       mgpu.dialect.layout_cast(op.result, out_layout)
 
     mgpu.infer_layout(self.module)
-    in_layout = tcgen05.tmem_default_layout(packing=1)
+    in_layout = tcgen05.tmem_default_layout(packing)
     in_layout = layouts.to_layout_attr(in_layout)
     self.checkInTmemLayouts(op, [in_layout])
     self.checkOutLayouts(op, [out_layout])
@@ -1742,12 +1763,12 @@ class LayoutInferenceTest(parameterized.TestCase):
       mgpu.infer_layout(self.module)
 
   def test_async_store_smem_to_tmem_rejects_incompatible_tmem_packing(self):
-    f32 = ir.F32Type.get()
+    f16 = ir.F16Type.get()
     shape = (128, 128)
-    dest_type = ir.MemRefType.get(shape, f32, memory_space=mgpu.utils.tmem())
-    src_type = ir.MemRefType.get(shape, f32, memory_space=mgpu.utils.smem())
+    dest_type = ir.MemRefType.get(shape, f16, memory_space=mgpu.utils.tmem())
+    src_type = ir.MemRefType.get(shape, f16, memory_space=mgpu.utils.smem())
 
-    bad_packing = 2
+    bad_packing = 1  # Copies from SMEM require fully packed TMEM.
     dest_layout_bad_packing = tcgen05.tmem_default_layout(packing=bad_packing)
     dest_layout_attr = layouts.to_layout_attr(dest_layout_bad_packing)
 
@@ -3939,10 +3960,19 @@ class LayoutInferenceTest(parameterized.TestCase):
     ):
       mgpu.infer_layout(self.module)
 
-  def test_tmem_layout_cast_incompatible_with_ref_shape_is_unsatisfiable(self):
+  @parameterized.named_parameters(
+      ("shape", (4, 4), jnp.float16),
+      ("packing_f32", (128, 128), jnp.float32),
+      ("packing_int8", (128, 128), jnp.int8),
+  )
+  def test_tmem_layout_cast_rejects_layout_incompatible_with_ref(
+      self, shape, dtype
+  ):
     with ir.InsertionPoint(self.module.body):
-      f32 = ir.F32Type.get()
-      ref_ty = ir.MemRefType.get((4, 4), f32, memory_space=mgpu.utils.tmem())
+      element_type = mgpu.utils.dtype_to_ir_type(dtype)
+      ref_ty = ir.MemRefType.get(
+          shape, element_type, memory_space=mgpu.utils.tmem()
+      )
       ref = undefs(ref_ty)
       mgpu.dialect.tmem_layout_cast(
           ref, layouts.to_layout_attr(mgpu.TMEM_NATIVE_LAYOUT)

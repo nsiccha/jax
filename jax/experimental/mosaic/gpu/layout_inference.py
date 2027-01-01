@@ -778,14 +778,9 @@ for _op in [
     arith.ShLIOp,
     arith.ShRUIOp,
     arith.ShRSIOp,
+    mgpu.MulFOp,
 ]:
   _add_constraint_system_derivation_rule(_op)(_pointwise_op_constraint_system)
-
-# TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
-if (_mulf_op := getattr(mgpu, "MulFOp", None)) is not None:
-  _add_constraint_system_derivation_rule(_mulf_op)(
-      _pointwise_op_constraint_system
-  )
 
 
 @_add_constraint_system_derivation_rule(mgpu.VectorLoadOp)
@@ -1576,7 +1571,7 @@ def _tmem_layout_cast_constraint_system(
   if not cs.is_valid_assignment(variable, tmem_layout):
     raise ValueError(
         f"Cannot cast to TMEM layout {tmem_layout.value} in {op}: the layout is"
-        f" not compatible with the operand shape {operand.shape}."
+        f" not compatible with the operand type {operand.value.type}."
     )
   return (
       cs.ConstraintSystem(assignments={variable: tmem_layout}),

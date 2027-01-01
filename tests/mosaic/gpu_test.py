@@ -966,12 +966,112 @@ class WGMMALayoutTest(TestCase):
     np.testing.assert_array_equal(result, expected)
 
   @parameterized.product(
+      dtype=[jnp.int32, jnp.uint32, jnp.int64, jnp.uint64, jnp.float32],
+      gmem=[False, True],
+  )
+  def test_atomic_rmw(self, dtype, gmem):
+    if dtype in (jnp.int64, jnp.uint64) and not config.enable_x64.value:
+      self.skipTest(f"{dtype} requires x64 to be enabled")
+    def kernel(_, counter, out, smem):
+      target = counter if gmem else smem
+      if not gmem:
+        with utils.single_thread(scope=utils.ThreadSubset.BLOCK):
+          memref.store(memref.load(counter, []), smem, [])
+        gpu.barrier()
+      old = utils.atomic_rmw(
+          target, c(1, dtype_to_ir_type(dtype)), "add", is_signed=is_signed(dtype)
+      )
+      memref.store(old, out, [gpu.thread_id(gpu.Dimension.x)])
+      if not gmem:
+        gpu.barrier()
+        with utils.single_thread(scope=utils.ThreadSubset.BLOCK):
+          memref.store(memref.load(smem, []), counter, [])
+    init = jnp.asarray(0, dtype=dtype)
+    olds, final = mgpu.as_gpu_kernel(
+        kernel, (1, 1, 1), (256, 1, 1), (), jax.ShapeDtypeStruct((256,), dtype),
+        () if gmem else jax.ShapeDtypeStruct((), dtype), inout_shape=init,
+    )(init)
+    np.testing.assert_array_equal(final, dtype(256))
+    np.testing.assert_array_equal(np.sort(olds), np.arange(256, dtype=dtype))
+
+  @parameterized.product(
+      op=["min", "max", "and", "or", "xor"],
+      dtype=[jnp.int32, jnp.uint32, jnp.int64, jnp.uint64],
+  )
+  def test_atomic_rmw_ops(self, op, dtype):
+    if dtype in (jnp.int64, jnp.uint64) and not config.enable_x64.value:
+      self.skipTest(f"{dtype} requires x64 to be enabled")
+    def kernel(_, vals_ref, counter, out, _smem):
+      idx = ir.IndexType.get()
+      with utils.single_thread(scope=utils.ThreadSubset.BLOCK):
+        for i in range(2):
+          old = utils.atomic_rmw(
+              counter, memref.load(vals_ref, [c(i, idx)]), op,
+              is_signed=is_signed(dtype),
+          )
+          memref.store(old, out, [c(i, idx)])
+    v0 = -3 if is_signed(dtype) else (1 << (jnp.iinfo(dtype).bits - 1)) + 5
+    vals = jnp.asarray([v0, 5], dtype=dtype)
+    init = jnp.asarray(10, dtype=dtype)
+    olds, final = mgpu.as_gpu_kernel(
+        kernel, (1, 1, 1), (128, 1, 1), vals,
+        jax.ShapeDtypeStruct((2,), dtype), (), inout_shape=init,
+    )(vals, init)
+    np_op = {
+        "min": np.minimum, "max": np.maximum,
+        "and": np.bitwise_and, "or": np.bitwise_or, "xor": np.bitwise_xor,
+    }[op]
+    after0 = np_op(init, vals[0])
+    np.testing.assert_array_equal(final, np_op(after0, vals[1]))
+    np.testing.assert_array_equal(olds, np.asarray([init, after0], dtype=dtype))
+
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_atomic_rmw_f32_ptx(self):
+    def kernel(_, counter, out, _smem):
+      with utils.single_thread(scope=utils.ThreadSubset.BLOCK):
+        old = utils.atomic_rmw(counter, c(1.0, ir.F32Type.get()), "add")
+        memref.store(old, out, [])
+    init = jnp.asarray(10.0, dtype=jnp.float32)
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      old, final = mgpu.as_gpu_kernel(
+          kernel, (1, 1, 1), (128, 1, 1), (),
+          jax.ShapeDtypeStruct((), jnp.float32), (), inout_shape=init,
+      )(init)
+    np.testing.assert_array_equal(old, jnp.float32(10.0))
+    np.testing.assert_array_equal(final, jnp.float32(11.0))
+    self.assertIn("atom.relaxed.gpu.global.add.f32", ptx())
+
+  @parameterized.parameters(
+      jnp.int16, jnp.int32, jnp.float32, jnp.int64, jnp.uint64, jnp.float64
+  )
+  def test_warp_bcast(self, dtype):
+    if (
+        dtype in (jnp.int64, jnp.uint64, jnp.float64)
+        and not config.enable_x64.value
+    ):
+      self.skipTest(f"{dtype} requires x64 to be enabled")
+
+    def kernel(_, inp, out, _smem):
+      tid = arith.index_cast(ir.IndexType.get(), utils.thread_idx())
+      val = utils._warp_bcast(memref.load(inp, [tid]), lane_idx=3)
+      memref.store(val, out, [tid])
+
+    x = jnp.arange(128, dtype=dtype)
+    if dtype in (jnp.int64, jnp.uint64):
+      x = x * ((1 << 32) + 1)  # Both 32-bit words differ across lanes.
+    elif dtype == jnp.float64:
+      x = x + 1.0 / (x + 3.0)  # Both 32-bit words differ across lanes.
+    y = mgpu.as_gpu_kernel(kernel, (1, 1, 1), (128, 1, 1), x, x, ())(x)
+    np.testing.assert_array_equal(y, jnp.repeat(x[3::32], 32))
+
+  @parameterized.product(
       dtype=[jnp.float8_e5m2fnuz, jnp.float8_e5m2, jnp.float8_e4m3b11fnuz,
              jnp.float8_e4m3fn, jnp.float8_e4m3fnuz],
       swizzle=(32, 64, 128),
       num_col_tiles=(1, 2, 3),
+      layout=(fa.WGMMA_LAYOUT, fa.TCGEN05_LAYOUT_8BIT),
   )
-  def test_load_and_store_tiled_f8(self, dtype, swizzle, num_col_tiles):
+  def test_load_and_store_tiled_f8(self, dtype, swizzle, num_col_tiles, layout):
     # We use a different test than `test_store_tiled` because converting
     # `iota` to `f8` type requires additional specialized logic that is not
     # yet available.
@@ -983,7 +1083,9 @@ class WGMMALayoutTest(TestCase):
       del ctx
       smem_inp, smem_out = smem
       copy(inp, smem_inp, swizzle=swizzle)
-      arr = mgpu.FragmentedArray.load_tiled(smem_inp, swizzle=swizzle)
+      arr = mgpu.FragmentedArray.load_tiled(
+          smem_inp, swizzle=swizzle, layout=layout
+      )
       arr.store_tiled(smem_out, swizzle=swizzle)
       copy(smem_out, out, swizzle=swizzle)
     expected = (
@@ -1697,6 +1799,7 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       dtype_packing=[(jnp.float32, 1), (jnp.float16, 1), (jnp.float16, 2), (jnp.float8_e5m2, 4)],
       reg_tmem_layout=[
           (lambda _c, _p: tcgen05.LAYOUT, lambda _, p: tcgen05.tmem_default_layout(p)),
+          (lambda _c, _p: tcgen05.LAYOUT_8BIT, lambda _, p: tcgen05.tmem_default_layout(p)),
           (lambda _c, _p: fa.WGMMA_LAYOUT, tcgen05.tmem_half_lane_layout),
           (
               lambda c, _p: tcgen05.fa_m64_collective_layout(c),
@@ -1719,7 +1822,8 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
     packed = jnp.finfo(dtype).bits * packing == 32
     if is_native_transfer and not packed:
       self.skipTest("Not implemented yet")
-    if not is_native_transfer and dtype == jnp.float8_e5m2:
+    is_8bit = dtype == jnp.float8_e5m2
+    if not is_native_transfer and is_8bit != (reg_layout == tcgen05.LAYOUT_8BIT):
       self.skipTest("Not implemented yet")
 
     def kernel(ctx, input, output, tmem):
@@ -2482,15 +2586,16 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       in_jax_dtype=(jnp.float8_e5m2, jnp.float8_e4m3fn),
       n=(128, 256),
       rhs_transpose=(False, True),
+      lhs_layout=(fa.tmem_native_layout(vector_length=4), tcgen05.LAYOUT_8BIT),
   )
-  def test_mma_lhs_tmem_fp8(self, in_jax_dtype, n, rhs_transpose):
+  def test_mma_lhs_tmem_fp8(self, in_jax_dtype, n, rhs_transpose, lhs_layout):
     # On sm_107f, these MMAs use K=64 instructions (see `tcgen05.mma`).
     self._basic_mma_lhs_tmem_test(
         m=128,
         n=n,
         in_jax_dtype=in_jax_dtype,
         out_jax_dtype=jnp.float32,
-        lhs_layout=fa.tmem_native_layout(vector_length=4),
+        lhs_layout=lhs_layout,
         swizzle=128,
         rhs_transpose=rhs_transpose,
     )

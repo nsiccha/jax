@@ -610,37 +610,10 @@ class IsTransferableTmemRegisters(IsTransferable):
   ) -> bool:
     if not isinstance(reg_layout, fa.TiledLayout):
       return False
-    packing = tmem_layout.vector_length
-    columns = self.shape[1]
-    is_at_least_16b = self.bitwidth in {16, 32}
-    if (
-        is_at_least_16b
-        and reg_layout == fa.TCGEN05_LAYOUT
-        and tmem_layout == tcgen05.tmem_default_layout(packing)
-    ):
-      return True
-    if (
-        reg_layout == tmem_layout.as_tiled_layout()
-        and packing * self.bitwidth == 32
-    ):
-      return True
-    if (
-        reg_layout == fa.TMEM_NATIVE_LAYOUT
-        and tmem_layout == tcgen05.tmem_default_layout(packing)
-        and ((self.bitwidth == 16 and packing == 1) or self.bitwidth == 32)
-    ):
-      return True
-    if is_at_least_16b and columns % 16 == 0 and packing <= columns // 2 and (
-        reg_layout == fa.WGMMA_LAYOUT
-        and tmem_layout == tcgen05.tmem_half_lane_layout(columns, packing)
-    ):
-      return True
-    if is_at_least_16b and columns % 16 == 0 and packing <= 8 and (
-        reg_layout == tcgen05.fa_m64_collective_layout(columns)
-        and tmem_layout == tcgen05.tmem_m64_collective_layout(columns, packing)
-    ):
-      return True
-    return False
+    plan = tcgen05.plan_tmem_transfer(
+        tmem_layout, reg_layout, cast(tuple[int, int], self.shape), self.bitwidth
+    )
+    return plan is not None
 
   def _constant_holds(self) -> bool:
     match self.source, self.target:
@@ -1431,11 +1404,11 @@ def _is_valid_smem_layout_assignment(
 
 
 def _is_valid_tmem_layout_assignment(
-    shape: tuple[int, ...], layout: tcgen05.TMEMLayout
+    var: Variable, layout: tcgen05.TMEMLayout
 ) -> bool:
+  bitwidth = utils.bitwidth(var.key.value.type.element_type)
   try:
-    # `layout.tiling.tile_shape` will raise if the shape is not tileable.
-    _ = layout.tiling.tile_shape(shape)
+    layout.check_type(var.shape, bitwidth)
   except ValueError:
     return False
   return True
@@ -1448,7 +1421,7 @@ def is_valid_assignment(var: Variable, layout: Constant) -> bool:
       return _is_valid_register_layout_assignment(var.shape, reg_layout)
     case TMEMLayout(value=tmem_layout):
       assert var.memory_space == MemorySpace.TMEM
-      return _is_valid_tmem_layout_assignment(var.shape, tmem_layout)
+      return _is_valid_tmem_layout_assignment(var, tmem_layout)
     case SMEMTransforms(tiling=tiling, swizzle=swizzle):
       assert var.memory_space == MemorySpace.SMEM
       return _is_valid_smem_layout_assignment(var, swizzle, tiling)

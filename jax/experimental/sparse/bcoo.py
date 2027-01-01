@@ -1613,7 +1613,7 @@ def bcoo_update_layout(mat: BCOO, *, n_batch: int | None = None, n_dense: int | 
 
   n_sparse = mat.ndim - n_batch - n_dense
   if on_inefficient not in ['error', 'warn', None]:
-    raise ValueError("on_inefficent={on_inefficient!r}; expected one of ['error', 'warn', None].")
+    raise ValueError(f"on_inefficient={on_inefficient!r}; expected one of ['error', 'warn', None].")
 
   if n_batch < 0:
     raise ValueError(f"n_batch must be non-negative; got {n_batch}")
@@ -1821,15 +1821,17 @@ def bcoo_concatenate(operands: Sequence[BCOO], *, dimension: int) -> BCOO:
     if len(nses) != 1:
       nse = max(nses)
       operands = [_bcoo_set_nse(op, nse) for op in operands]
-    new_indices = lax.concatenate([op.indices for op in operands], dimension=dimension)
+    new_indices = jnp.concatenate([op.indices for op in operands], axis=dimension)
     new_data = lax.concatenate([op.data for op in operands], dimension=dimension)
   elif dimension < n_batch + n_sparse:  # Concatenation along sparse axes
+    index_dtype = jnp.result_type(*(op.indices for op in operands))
     offsets = np.cumsum([0] + [op.shape[dimension] for op in operands[:-1]],
-                        dtype=operands[0].indices.dtype)
+                        dtype=index_dtype)
     new_data = lax.concatenate([op.data for op in operands], dimension=n_batch)
-    new_indices = lax.concatenate([op.indices.at[..., dimension - n_batch].add(offset)
-                                   for op, offset in safe_zip(operands, offsets)],
-                                  dimension=n_batch)
+    new_indices = lax.concatenate(
+        [op.indices.astype(index_dtype).at[..., dimension - n_batch].add(offset)
+         for op, offset in safe_zip(operands, offsets)],
+        dimension=n_batch)
   else:  # Concatenation along dense axes
     # TODO(jakevdp) should we implement this? In general it results in a wasteful
     # representation because we cannot assume that the indices match.

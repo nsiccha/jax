@@ -4576,7 +4576,7 @@ def _tri(dtype: DTypeLike, shape: Shape, offset: DimSize) -> Array:
                                      sharding=None)
 
 def _stop_gradient(x):
-  dtype = core.typeof(x).dtype
+  dtype = getattr(core.typeof(x), 'dtype', None)
   if (isinstance(dtype, dtypes.ExtendedDType) and
       not hasattr(dtype._rules, 'tangent_dtype')):
     return x
@@ -4638,6 +4638,9 @@ def reduce_precision(operand: float | ArrayLike,
   """Wraps XLA's `ReducePrecision
   <https://www.openxla.org/xla/operation_semantics#reduceprecision>`_
   operator.
+
+  For complex operands, precision reduction is applied independently to the
+  real and imaginary parts.
   """
   exponent_bits = core.concrete_or_error(
     operator.index, exponent_bits, "exponent_bits argument of lax.reduce_precision")
@@ -7219,6 +7222,7 @@ stage_p.def_impl(_stage_impl)
 batching.defvectorized(stage_p)
 ad.deflinear2(stage_p, lambda ct, _: [ct])
 mlir.register_lowering(stage_p, lambda ctx, operand: [operand])
+core.noop_partition_primitives.add(stage_p)
 pe.const_fold_rules[stage_p] = lambda consts, params, out_avals: consts
 
 def _stage_bind_with_trace(trace, args, avals, params):
@@ -7756,7 +7760,8 @@ def _dot_general_transpose_rhs(g, x, y, *, dimension_numbers, precision,
   (x_contract, y_contract), (x_batch, y_batch) = dimension_numbers
   swapped_dimension_numbers = ((y_contract, x_contract), (y_batch, x_batch))
   return _dot_general_transpose_lhs(
-    g, y, x, dimension_numbers=swapped_dimension_numbers, precision=precision,
+    g, y, x, dimension_numbers=swapped_dimension_numbers,
+    precision=_swap_precision(precision),
     preferred_element_type=preferred_element_type, out_sharding=out_sharding,
     swap_ans=True)
 
@@ -9293,6 +9298,8 @@ broadcast_in_dim_p = standard_primitive(
     layout_rule=_broadcast_in_dim_layout_rule)
 broadcast_in_dim_p.def_impl(partial(dispatch.apply_primitive, broadcast_in_dim_p))
 ad.primitive_jvps[broadcast_in_dim_p] = _broadcast_in_dim_jvp_rule
+ad.primitive_linearizations[broadcast_in_dim_p] = partial(
+    ad.linear_linearize, broadcast_in_dim_p)
 ad.primitive_transposes[broadcast_in_dim_p] = _broadcast_in_dim_transpose_rule
 batching.fancy_primitive_batchers[broadcast_in_dim_p] = _broadcast_in_dim_batch_rule
 pe.forwarding_rules[broadcast_in_dim_p] = _broadcast_in_dim_fwd_rule
@@ -11840,7 +11847,7 @@ def _reduce_precision_layout_rule(out_aval, operand, *, exponent_bits,
 
 reduce_precision_p = standard_primitive(
     _reduce_precision_shape_rule,
-    partial(unop_dtype_rule, _identity, _float, 'reduce_precision'),
+    partial(unop_dtype_rule, _identity, _float | _complex, 'reduce_precision'),
     name='reduce_precision', sharding_rule=_reduce_precision_sharding_rule,
     vma_rule=partial(core.standard_vma_rule, 'reduce_precision'),
     ur_rule=_reduce_precision_ur_rule,
@@ -11851,8 +11858,14 @@ batching.defvectorized(reduce_precision_p)
 
 def _reduce_precision_lower(ctx, operand, *, exponent_bits, mantissa_bits):
   aval_out, = ctx.avals_out
-  out = hlo.reduce_precision(operand, mlir.i32_attr(exponent_bits),
-                             mlir.i32_attr(mantissa_bits))
+  exp_bits = mlir.i32_attr(exponent_bits)
+  mant_bits = mlir.i32_attr(mantissa_bits)
+  if dtypes.issubdtype(aval_out.dtype, np.complexfloating):
+    re = hlo.reduce_precision(hlo.real(operand), exp_bits, mant_bits)
+    im = hlo.reduce_precision(hlo.imag(operand), exp_bits, mant_bits)
+    out = hlo.complex(re, im)
+  else:
+    out = hlo.reduce_precision(operand, exp_bits, mant_bits)
   return [mlir.lower_with_explicit_types(ctx, out, aval_out)]
 
 mlir.register_lowering(
@@ -12249,8 +12262,14 @@ def _stop_gradient_batch_rule(batched_args, batch_dims):
   dim, = batch_dims
   return stop_gradient(x), dim
 
+def _stop_gradient_to_lojax(hi_x):
+  aval = core.typeof(hi_x)
+  return aval.raise_val(*(_stop_gradient(x) for x in aval.lower_val(hi_x)))
+
 ad.primitive_jvps[ad_util.stop_gradient_p] = _stop_gradient_jvp_rule
 batching.primitive_batchers[ad_util.stop_gradient_p] = _stop_gradient_batch_rule
+ad_util.stop_gradient_p.is_high = lambda aval: aval.is_high  # type: ignore
+ad_util.stop_gradient_p.to_lojax = _stop_gradient_to_lojax  # type: ignore
 
 
 def create_token(_=None):
@@ -12481,16 +12500,14 @@ def _copy_lowering(ctx, x):
   return [mlir.lower_with_sharding_in_types(ctx, x, out_aval)]
 mlir.register_lowering(
     copy_p, _copy_lowering)
-core.collective_rules[copy_p] = (
-    lambda *_, **__: core.PartitioningRule())
+core.noop_partition_primitives.add(copy_p)
 ad.deflinear(copy_p, lambda t: [copy_p.bind(t)])
 batching.defvectorized(copy_p)
 copy_p.is_high = lambda x: x.is_high  # type: ignore
 
 def _copy_to_lojax(hi_x):
   aval = core.typeof(hi_x)
-  lo_x, = aval.lower_val(hi_x)
-  return aval.raise_val(copy_p.bind(lo_x))
+  return aval.raise_val(*(copy_p.bind(x) for x in aval.lower_val(hi_x)))
 copy_p.to_lojax = _copy_to_lojax  # type: ignore
 
 
@@ -12816,7 +12833,7 @@ def _check_shapelike(fun_name, arg_name, obj, non_zero_shape=False):
 
 def _const(example, val):
   dtype = _dtype(example)
-  if dtypes.is_weakly_typed_scalar(example):
+  if dtypes.is_weakly_typed_scalar(example) and np.ndim(val) == 0:
     val = dtypes.scalar_type_of(example)(val)
     return val if dtype == _dtype(val) else np.array(val, dtype)
   return literals.TypedNdArray(np.array(val, dtype))
@@ -12917,6 +12934,20 @@ def canonicalize_precision(precision: PrecisionLike) -> CanonicalPrecision:
       "- a lax.DotAlgorithmPreset or the name of one of these presets, or\n"
       "- a lax.DotAlgorithm value;\n"
       f"but got {precision}.")
+
+
+def _swap_precision(precision: PrecisionLike) -> PrecisionLike:
+  """Swaps the LHS and RHS operand precisions of a dot precision spec."""
+  if isinstance(precision, DotAlgorithm):
+    return precision._replace(
+        lhs_precision_type=precision.rhs_precision_type,
+        rhs_precision_type=precision.lhs_precision_type,
+        lhs_component_count=precision.rhs_component_count,
+        rhs_component_count=precision.lhs_component_count,
+    )
+  if isinstance(precision, (list, tuple)) and len(precision) == 2:
+    return type_cast(PrecisionLike, (precision[1], precision[0]))
+  return precision
 
 
 def _balanced_cmp(x, y):

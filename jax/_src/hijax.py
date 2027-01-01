@@ -42,6 +42,7 @@ from jax._src.interpreters import partial_eval as pe
 from jax._src.interpreters import remat
 from jax._src.partition_spec import PartitionSpec
 from jax._src.custom_derivatives import (
+    _custom_vjp_call_transpose,
     CustomVJPPrimal, _temporary_dtype_exception, _check_for_returned_refs,
     _check_for_aliased_refs, _stop_gradient)
 from jax._src.errors import UnexpectedTracerError
@@ -600,6 +601,7 @@ def _call_hi_primitive_linearized_transpose(
         f"backward-pass log entries, got {type(log).__name__}")
   return log
 ad.fancy_transposes[call_hi_primitive_linearized_p] = _call_hi_primitive_linearized_transpose
+ad.vjp_nodes.add(call_hi_primitive_linearized_p)
 
 def _call_hi_primitive_linearized_prettyprint(eqn, context, settings):
   params = dict(nz_in_flat=eqn.params['nz_in_flat'],
@@ -926,6 +928,9 @@ class CustomVJPTraced(HiPrim):
       in_cts, logs = self.bwd(res, outgrad)
     _accum_args_grad(arg_accums[2:], in_cts)
     return logs
+
+  def transpose(self, out_ct, *maybe_accums):
+    _custom_vjp_call_transpose()
 
   def jvp(self, primals, tangents):
     zero = lambda x: isinstance(x, ad_util.Zero)

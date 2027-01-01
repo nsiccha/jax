@@ -19,6 +19,8 @@ Remember to align the itemized text with the first line of an item within a list
     {func}`jax.pallas.kernel` instead.
   * Removed the previously deprecated `jax.experimental.pallas.reciprocal`.
     Use {func}`jax.pallas.tpu.reciprocal` instead.
+  * Removed the previously deprecated `jax.experimental.pallas.DeviceIdType`
+    (deprecated in JAX v0.12.0).
   * Passing a non-`None` `device_id_type` to {func}`jax.pallas.semaphore_signal`,
     {func}`jax.pallas.tpu.make_async_remote_copy`, or
     {func}`jax.pallas.mosaic_gpu.remote_ref` now raises a `ValueError` instead of
@@ -36,6 +38,8 @@ Remember to align the itemized text with the first line of an item within a list
     JAX v0.12.0). Use `jax.pallas.tpu.bitcast(x, dtype, dim=-1)` instead.
   * Removed the previously deprecated `jax.pallas.tpu.BufferType.MANUAL`
     (deprecated in JAX v0.12.0).
+  * Removed the previously deprecated
+    `jax.experimental.pallas.tpu.BufferedRefBase` (deprecated in JAX v0.12.0).
 
 ### Mosaic GPU
 

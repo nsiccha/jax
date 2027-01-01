@@ -640,14 +640,16 @@ class NumpyLinalgTest(jtu.JaxTestCase):
         for shape in [(3,), (3, 4), (2, 3, 4, 5)]
         for axis in _axis_for_ndim(len(shape))
       ],
-      dtype=float_types + complex_types,
+      dtype=float_types + complex_types + int_types + jtu.dtypes.all_unsigned,
       keepdims=[True, False],
-      ord=[1, -1, 2, -2, np.inf, -np.inf],
+      ord=[0, 1, -1, 2, -2, 3, np.inf, -np.inf],
   )
+  @jtu.ignore_warning(category=RuntimeWarning, message="divide by zero")
   def testVectorNorm(self, shape, dtype, keepdims, axis, ord):
     rng = jtu.rand_default(self.rng())
     args_maker = lambda: [rng(shape, dtype)]
     np_fn = partial(np.linalg.vector_norm, ord=ord, keepdims=keepdims, axis=axis)
+    np_fn = jtu.promote_like_jnp(np_fn, inexact=True)
     jnp_fn = partial(jnp.linalg.vector_norm, ord=ord, keepdims=keepdims, axis=axis)
     tol = 1E-3 if jtu.test_device_matches(['tpu']) else None
     self._CheckAgainstNumpy(np_fn, jnp_fn, args_maker, tol=tol)
@@ -2302,6 +2304,50 @@ class ScipyLinalgTest(jtu.JaxTestCase):
            np.complex128: 1e-12}
     self.assertAllClose(result, expected, rtol=tol, atol=tol)
     self._CompileAndCheck(fn, args_maker)
+
+  @jtu.sample_product(
+    bdims=[
+        (None, None, 0), (None, None, 1), (None, None, -1),
+        (0, 0, None), (0, 0, 0), (1, 0, 2),
+    ],
+    a_shape=[(4, 4), (5, 3), (2, 5, 3)],
+    left=[True, False],
+    transpose=[True, False],
+    dtype=float_types + complex_types,
+  )
+  def testOrmqrBatching(self, bdims, a_shape, left, transpose, dtype):
+    rng = jtu.rand_default(self.rng())
+    batch_size = 6
+    m = a_shape[-2]
+    c_shape = a_shape[:-2] + ((m, 2) if left else (2, m))
+
+    def batch(shape, bdim):
+      return shape if bdim is None else (batch_size,) + shape
+
+    a_bdim, _, c_bdim = bdims
+    a, taus = lax_linalg.geqrf(rng(batch(a_shape, a_bdim), dtype))
+    c = rng(batch(c_shape, c_bdim), dtype)
+    ormqr = partial(lax_linalg.ormqr, left=left, transpose=transpose)
+    expected = jnp.stack([
+        ormqr(*(x if bdim is None else x[i]
+                for x, bdim in zip((a, taus, c), bdims)))
+        for i in range(batch_size)])
+
+    args = [x if bdim is None else jnp.moveaxis(x, 0, bdim)
+            for x, bdim in zip((a, taus, c), bdims)]
+    tol = {np.float32: 1e-5, np.complex64: 1e-5, np.float64: 1e-12,
+           np.complex128: 1e-12}
+    self.assertAllClose(vmap(ormqr, bdims)(*args), expected, rtol=tol, atol=tol)
+
+  @jtu.sample_product(left=[True, False])
+  def testOrmqrBatchingDoesNotBroadcastFactorization(self, left):
+    a, taus = jnp.ones((5, 3)), jnp.ones((3,))
+    c = jnp.ones((6, 5, 2) if left else (6, 2, 5))
+    ormqr = partial(lax_linalg.ormqr, left=left)
+    jaxpr = jax.make_jaxpr(vmap(ormqr, (None, None, 0)))(a, taus, c)
+    eqn, = [e for e in jaxpr.eqns if e.primitive is lax_linalg.ormqr_p]
+    self.assertEqual([v.aval.shape for v in eqn.invars],
+                     [(5, 3), (3,), (5, 12) if left else (12, 5)])
 
   @jtu.sample_product(
       shape=[(1, 1), (2, 4, 4), (0, 100, 100), (10, 10)],

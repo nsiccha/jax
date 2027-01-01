@@ -2220,6 +2220,28 @@ class HijaxTest(jtu.JaxTestCase):
     for log in glogss.values():
       self.assertArraysEqual(log['x'], xs)
 
+  def test_hiprim_vjp_zero_input_tangents(self):
+    class Probe(HiPrim):
+      def __init__(self, aval):
+        self.in_avals, self.out_aval, self.params = (aval,), aval, {}
+        super().__init__()
+      def expand(self, x): return x
+      def vjp_fwd(self, nzs_in, x): return x, (), True
+      def vjp_bwd_retval_logs(self, res, ct): return (ct,), {'ct': ct}
+
+    c = jnp.array(2.0)
+    f = lambda x: x + Probe(jax.typeof(c))(c)
+    self.assertAllClose(jax.grad(f)(1.0), 1.0)
+    self.assertAllClose(jax.jit(jax.grad(f, with_logs=True))(1.0),
+                        (1.0, {'ct': 1.0}), check_dtypes=False)
+
+    r = jax.new_ref(2.0)
+    @jax.custom_vjp
+    def h(y): return y + r[...]
+    h.defvjp(lambda y: (y + r[...], ()), lambda _, ct: (ct,))
+    with config.custom_vjp3(True):
+      self.assertAllClose(jax.grad(lambda x: x + h(jnp.array(3.0)))(1.0), 1.0)
+
   @parameterized.product(
       transform=['eager', 'jit', 'jit_pullback', 'checkpoint', 'scan',
                  'jit_boundary', 'scan_boundary', 'cond_boundary'],
@@ -3176,6 +3198,35 @@ class HijaxTest(jtu.JaxTestCase):
     self.assertAllClose(dy, jnp.full(2, 2.0))
     self.assertAllClose(dscale, jnp.sum(x * 2.0))
 
+  def test_stop_gradient_checkpoint_name_copy_hitype(self):
+    # https://github.com/jax-ml/jax/issues/43745
+    q = QArray(jnp.ones((2, 3), jnp.int8), jnp.array([1.0, 2.0], jnp.float32))
+    ops = (jax.lax.stop_gradient,
+           lambda z: jax.ad_checkpoint.checkpoint_name(z, 'a'),
+           jax.lax.copy_p.bind)
+    for op in ops:
+      for fn in (op, jax.jit(op)):
+        out = fn(q)
+        self.assertArraysEqual(out.arr, q.arr)
+        self.assertArraysEqual(out.scale, q.scale)
+      self.assertEqual(jax.jit(op)(HiTup(())).elts, ())
+
+    x = jnp.array([0.5, 1.0, 1.5])
+    def loss(x):
+      s = jax.lax.stop_gradient(make_tup(x, 2.0 * x))
+      return jnp.sum(get_tuple_element(s, 0) * x + get_tuple_element(s, 1))
+    self.assertAllClose(jax.grad(jax.jit(loss))(x), x)
+
+    policy = jax.checkpoint_policies.save_only_these_names('a')
+    @partial(jax.checkpoint, policy=policy)
+    def f(x):
+      t = jax.ad_checkpoint.checkpoint_name(
+          make_tup(jnp.sin(x), jnp.cos(x)), 'a')
+      return jnp.sum(get_tuple_element(t, 0) * get_tuple_element(t, 1))
+    expected = jax.grad(lambda x: jnp.sum(jnp.sin(x) * jnp.cos(x)))(x)
+    self.assertAllClose(jax.jit(jax.grad(f))(x), expected)
+    self.assertTrue(any("named 'a'" in d for _, d in saved_residuals(f, x)))
+
   @jtu.with_explicit_mesh((2,), 'x')
   def test_shmap_grad_hitype(self, mesh):
     class Mul(HiPrim):
@@ -3493,6 +3544,33 @@ class HijaxTest(jtu.JaxTestCase):
       out_jit = jax.jit(fn)(box)
       self.assertIsInstance(out_jit, jax.Array)
       self.assertArraysEqual(out_jit, x)
+
+  @parameterized.parameters([False, True])
+  @jtu.thread_unsafe_test()
+  def test_debug_print_and_callback(self, jit):
+    q = QArray(
+        arr=jnp.arange(6, dtype=jnp.int8).reshape(2, 3),
+        scale=jnp.array([1.5, 2.5], dtype=jnp.float32),
+    )
+    cpu = jax.local_devices(backend='cpu')[0]
+    q_cpu = QArray(jax.device_put(q.arr, cpu), jax.device_put(q.scale, cpu))
+    seen = []
+
+    def f(q_in):
+      jax.debug.print('{}', q_in)
+      jax.debug.callback(seen.append, q_in)
+      return q_in
+
+    fn = jax.jit(f) if jit else f
+    with jtu.capture_stdout() as output:
+      out = fn(q)
+      jax.effects_barrier()
+    self.assertIsInstance(out, QArray)
+    self.assertEqual(output(), f'{q_cpu}\n')
+    self.assertLen(seen, 1)
+    self.assertIsInstance(seen[0], QArray)
+    self.assertArraysEqual(seen[0].arr, q.arr)
+    self.assertArraysEqual(seen[0].scale, q.scale)
 
 
 class RefTest(jtu.JaxTestCase):

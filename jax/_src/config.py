@@ -742,7 +742,7 @@ def int_state(
   Returns:
     A contextmanager to control the thread-local state value.
   """
-  if not isinstance(default, int):
+  if isinstance(default, bool) or not isinstance(default, int):
     raise TypeError(f"Default value must be of type int, got {default} "
                     f"of type {getattr(type(default), '__name__', type(default))}")
   name = name.lower()
@@ -755,7 +755,8 @@ def int_state(
   config._contextmanager_flags.add(name)
 
   def parser(new_val):
-    if new_val is not None and not isinstance(new_val, int):
+    if new_val is not None and (isinstance(new_val, bool) or
+                                not isinstance(new_val, int)):
       raise ValueError(f'new int config value must be None or of type int, '
                        f'got {new_val} of type {type(new_val)}')
     if new_val is not None and validator is not None:
@@ -808,7 +809,8 @@ def float_state(
   config._contextmanager_flags.add(name)
 
   def parser(new_val):
-    if new_val is not None and not isinstance(new_val, (float, int)):
+    if new_val is not None and (isinstance(new_val, bool) or
+                                not isinstance(new_val, (float, int))):
       raise ValueError(
         f'new float config value must be None or of type float, '
         f'got {new_val} of type {type(new_val)}')
@@ -1448,7 +1450,9 @@ legacy_prng_key = enum_class_state(
     enum_class=LegacyPrngKeyState,
     default=LegacyPrngKeyState.ALLOW,
     help=('Specify the behavior when raw PRNG keys are passed to '
-          'jax.random APIs.')
+          'jax.random APIs.'),
+    include_in_jit_key=True,
+    include_in_trace_context=True,
 )
 
 enable_custom_prng = bool_state(
@@ -1456,14 +1460,18 @@ enable_custom_prng = bool_state(
     default=False,
     upgrade=True,
     help=('Enables an internal upgrade that allows one to define custom '
-          'pseudo-random number generator implementations.'))
+          'pseudo-random number generator implementations.'),
+    include_in_jit_key=True,
+    include_in_trace_context=True)
 
 default_prng_impl = enum_state(
     name='jax_default_prng_impl',
     enum_values=['threefry2x32', 'threefry4x32', 'rbg', 'unsafe_rbg', 'philox2x32', 'philox4x32'],
     default='threefry2x32',
     help=('Select the default PRNG implementation, used when one is not '
-          'explicitly provided at seeding time.'))
+          'explicitly provided at seeding time.'),
+    include_in_jit_key=True,
+    include_in_trace_context=True)
 
 threefry_partitionable = bool_state(
     name='jax_threefry_partitionable',
