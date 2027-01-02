@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/jax",
     "ref": "dogfood",
-    "sha": "f1ade1b25217c5834a3896031b84ce0d2f0ffa4f"
+    "sha": "a6f0b14748366080e8ce93f909fe066f068a2447"
   },
   "upstream": {
     "repo": "jax-ml/jax",
     "ref": "main",
-    "sha": "532b404d77afa5b5748d1d100b61af2b43439488"
+    "sha": "6616e4845e78cfd3acc7372475b605e982d94492"
   },
-  "prepared_at": "2026-12-30T11:30:16+00:00",
+  "prepared_at": "2027-01-02T06:40:07+00:00",
   "problems": [
     {
       "id": "custom-vjp-input-residual",
@@ -216,6 +216,22 @@
           ],
           "result": "passed",
           "detail": "The same 7 cases passed at 8129936d54fbe747b4adb79de137ce121be71a82. The complete checkify suite passed all 150 cases. The standalone example produced -0.9899924966004454."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "7 of 7 regression cases failed on upstream 6616e4845e78cfd3acc7372475b605e982d94492 with jaxlib 0.12.2+nsiccha.zeta2 on CPU. The standalone example produced 1.0."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 7 cases passed at a6f0b14748366080e8ce93f909fe066f068a2447. The complete checkify suite passed all 150 cases. The standalone example produced -0.9899925."
         }
       ],
       "draft": {
@@ -403,6 +419,22 @@
           ],
           "result": "passed",
           "detail": "The same 1 case passed at 8129936d54fbe747b4adb79de137ce121be71a82. The complete checkify suite passed all 150 cases. The standalone example produced -inf."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "1 of 1 regression case failed on upstream 6616e4845e78cfd3acc7372475b605e982d94492 with jaxlib 0.12.2+nsiccha.zeta2 on CPU. The standalone example produced AttributeError: 'Error' object has no attribute 'has_error'."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 1 case passed at a6f0b14748366080e8ce93f909fe066f068a2447. The complete checkify suite passed all 150 cases. The standalone example produced -inf."
         }
       ],
       "draft": {
@@ -595,6 +627,22 @@
           ],
           "result": "passed",
           "detail": "The same 1 case passed at 8129936d54fbe747b4adb79de137ce121be71a82. The complete checkify suite passed all 150 cases. The standalone example produced too large (`check` failed)."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "1 of 1 regression case failed on upstream 6616e4845e78cfd3acc7372475b605e982d94492 with jaxlib 0.12.2+nsiccha.zeta2 on CPU. The standalone example produced None."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 1 case passed at a6f0b14748366080e8ce93f909fe066f068a2447. The complete checkify suite passed all 150 cases. The standalone example produced too large (`check` failed)."
         }
       ],
       "draft": {
@@ -792,6 +840,22 @@
           ],
           "result": "passed",
           "detail": "The same 2 cases passed at 8129936d54fbe747b4adb79de137ce121be71a82. The complete checkify suite passed all 150 cases. The standalone example produced -0.9899924966004454."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "2 of 2 regression cases failed on upstream 6616e4845e78cfd3acc7372475b605e982d94492 with jaxlib 0.12.2+nsiccha.zeta2 on CPU. The standalone example produced ValueError: foreach() argument 2 is shorter than argument 1."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 2 cases passed at a6f0b14748366080e8ce93f909fe066f068a2447. The complete checkify suite passed all 150 cases. The standalone example produced -0.9899925."
         }
       ],
       "draft": {
@@ -951,6 +1015,30 @@
           ],
           "result": "passed",
           "detail": "The 3 cases passed on CPU with JAX_ENABLE_X64=0 and 1, jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at 8129936d54fbe747b4adb79de137ce121be71a82. That jaxlib was built with this branch's StableHLO patch."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "git apply --check for the XLA and StableHLO patches"
+          ],
+          "result": "passed",
+          "detail": "The JAX patches apply to XLA 0c5e818befd52adf1dcf20aaaec31279b4aaa8e6 and StableHLO bce6f7ff35a50a486c371368e8035c61e9a9dd01."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "SciPy comparison of zeta, polygamma and grad(digamma)"
+          ],
+          "result": "passed",
+          "detail": "42 scalar comparisons including negative nonintegral arguments passed on cpu with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at a6f0b14748366080e8ce93f909fe066f068a2447."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/lax_scipy_special_functions_test.py::testZetaNegativeQ"
+          ],
+          "result": "passed",
+          "detail": "The 3 cases passed on CPU with JAX_ENABLE_X64=0 and 1, jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at a6f0b14748366080e8ce93f909fe066f068a2447. That jaxlib was built with this branch's StableHLO patch."
         }
       ]
     },
@@ -1066,6 +1154,30 @@
           ],
           "result": "passed",
           "detail": "19 passed and 0 skipped on NVIDIA GeForce RTX 5060 Ti with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at cf1f20f4a41a5747ab98c35f8996a0f812288852. JAX_ENABLE_X64=0."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/linalg_test.py"
+          ],
+          "result": "passed",
+          "detail": "49 passed and 0 skipped on cpu with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at a6f0b14748366080e8ce93f909fe066f068a2447. JAX_ENABLE_X64=0."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/linalg_test.py"
+          ],
+          "result": "passed",
+          "detail": "53 passed and 0 skipped on cpu with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at a6f0b14748366080e8ce93f909fe066f068a2447. JAX_ENABLE_X64=1."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/linalg_test.py"
+          ],
+          "result": "passed",
+          "detail": "19 passed and 0 skipped on NVIDIA GeForce RTX 5060 Ti with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at a6f0b14748366080e8ce93f909fe066f068a2447. JAX_ENABLE_X64=0."
         }
       ]
     },
@@ -1161,6 +1273,22 @@
           ],
           "result": "passed",
           "detail": "74 passed and 0 skipped on NVIDIA GeForce RTX 5060 Ti with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at cf1f20f4a41a5747ab98c35f8996a0f812288852. Both add and subtract gave the expected values and input_batching_dims = [0, 1]."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/lax_vmap_test.py"
+          ],
+          "result": "passed",
+          "detail": "74 passed and 0 skipped on cpu with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at a6f0b14748366080e8ce93f909fe066f068a2447. Both add and subtract gave the expected values and input_batching_dims = [1]."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/lax_vmap_test.py"
+          ],
+          "result": "passed",
+          "detail": "74 passed and 0 skipped on NVIDIA GeForce RTX 5060 Ti with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at a6f0b14748366080e8ce93f909fe066f068a2447. Both add and subtract gave the expected values and input_batching_dims = [0, 1]."
         }
       ]
     },
@@ -1211,6 +1339,22 @@
           ],
           "result": "passed",
           "detail": "The same 6 cases passed at 8129936d54fbe747b4adb79de137ce121be71a82. The complete checkify suite passed all 150 cases. The standalone example produced [5, 5, 6] None."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "failed",
+          "detail": "3 of 6 regression cases failed on upstream 6616e4845e78cfd3acc7372475b605e982d94492 with jaxlib 0.12.2+nsiccha.zeta2 on CPU. The standalone example produced ValueError: Checkify does not support batched while-loops (checkify-of-vmap-of-while). ."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/checkify_test.py"
+          ],
+          "result": "passed",
+          "detail": "The same 6 cases passed at a6f0b14748366080e8ce93f909fe066f068a2447. The complete checkify suite passed all 150 cases. The standalone example produced [5, 5, 6] None."
         }
       ],
       "draft": {
@@ -1274,6 +1418,68 @@
           ],
           "result": "not-run",
           "detail": "End-to-end verification with a rebuilt jaxlib is pending."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "git apply --check for the XLA and XNNPACK log subnormal patches"
+          ],
+          "result": "passed",
+          "detail": "The XNNPACK log subnormal patches apply cleanly to XLA 0c5e818befd52adf1dcf20aaaec31279b4aaa8e6 and XNNPACK 4ccda81cce710cafa6bb1da66fdc43fddd3a3e77 for a6f0b14748366080e8ce93f909fe066f068a2447."
+        }
+      ]
+    },
+    {
+      "id": "checkpoint-known-effectful-while",
+      "role": "fix",
+      "title": "Checkpointing a known effectful while loop fails or replays effects",
+      "summary": "Under jax.checkpoint with nothing_saveable, a while_loop whose inputs are all known but whose body or condition has effects (such as debug callbacks or Ref updates) tried to split the loop and save dynamic per-iteration residuals or replay effects. Keep a fully known effectful while loop on the known forward pass only, matching other known effectful primitives, so partial evaluation saves only the final outputs needed later and runs effects once. Ported from jax-v0.12.2-fleet-repairs (25d5e1f6).",
+      "repairs": [],
+      "upstream_refs": [],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "a6f0b14748366080e8ce93f909fe066f068a2447",
+            "title": "[checkpoint] Run known effectful while loops on the forward pass only",
+            "original": [
+              "a6f0b14748366080e8ce93f909fe066f068a2447"
+            ]
+          }
+        ],
+        "why_together": "The partial-evaluation rule fix, changelog note, and regression tests are in one commit."
+      },
+      "depends_on": [],
+      "requires": [],
+      "draft": {
+        "title": "Checkpointing a known effectful while loop fails or replays effects",
+        "body": "Under jax.checkpoint with nothing_saveable, a while_loop whose inputs are all known but whose body or condition has effects (such as debug callbacks or Ref updates) tried to split the loop and save dynamic per-iteration residuals or replay effects. Keep a fully known effectful while loop on the known forward pass only, matching other known effectful primitives, so partial evaluation saves only the final outputs needed later and runs effects once. Ported from jax-v0.12.2-fleet-repairs (25d5e1f6).\n\n[Regression case](https://github.com/nsiccha/jax/blob/a6f0b14748366080e8ce93f909fe066f068a2447/tests/lax_control_flow_test.py)",
+        "prepared_at": "2027-01-02T03:15:16+00:00"
+      },
+      "validation": [
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/lax_control_flow_test.py"
+          ],
+          "result": "failed",
+          "detail": "5 of 5 test_checkpoint_known_while cases failed on upstream 6616e4845e78cfd3acc7372475b605e982d94492 with jaxlib 0.12.2+nsiccha.zeta2 on CPU."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/lax_control_flow_test.py"
+          ],
+          "result": "passed",
+          "detail": "All 5 test_checkpoint_known_while cases passed at a6f0b14748366080e8ce93f909fe066f068a2447 with jaxlib 0.12.2+nsiccha.zeta2 on CPU."
+        },
+        {
+          "base": "6616e4845e78cfd3acc7372475b605e982d94492",
+          "tests": [
+            "tests/lax_control_flow_test.py"
+          ],
+          "result": "passed",
+          "detail": "5 passed and 0 skipped on cpu with jaxlib 0.12.2+nsiccha.zeta2 and the Python sources at a6f0b14748366080e8ce93f909fe066f068a2447."
         }
       ]
     }
